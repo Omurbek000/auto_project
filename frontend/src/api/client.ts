@@ -1,5 +1,4 @@
 import axios, { AxiosError, type InternalAxiosRequestConfig } from 'axios'
-import type { LoginResponse } from '@/types/api'
 
 export const API_URL =
   (import.meta.env.VITE_API_URL as string | undefined) ?? 'http://127.0.0.1:8000'
@@ -66,15 +65,22 @@ interface RetriableConfig extends InternalAxiosRequestConfig {
 
 let refreshPromise: Promise<string> | null = null
 
+interface RefreshResponse {
+  access: string
+  refresh?: string
+}
+
 function refreshAccessToken(): Promise<string> {
   const refresh = tokenStore.getRefresh()
   if (!refresh) return Promise.reject(new Error('no refresh token'))
   if (!refreshPromise) {
     refreshPromise = axios
-      .post<LoginResponse>(`${API_URL}/token/refresh/`, { refresh })
+      .post<RefreshResponse>(`${API_URL}/token/refresh/`, { refresh })
       .then((res) => {
         const access = res.data.access
-        tokenStore.setAccess(access)
+        // При ротации бэкенд присылает новый refresh — сохраняем его,
+        // иначе старый попадёт в blacklist и сессия завершится досрочно.
+        tokenStore.set(access, res.data.refresh ?? refresh)
         return access
       })
       .finally(() => {

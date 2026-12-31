@@ -36,20 +36,21 @@ from .services import send_sms, send_email, log_action
 
 # Вспомогательная функция: сколько дней сдавалась каждая машина (без учёта цены).
 # Считает все неотменённые аренды из переданного queryset.
-# Возвращает список словарей {car_id, car, rental_days, rentals_count},
+# Возвращает список словарей {id, brand, model_name, rental_days, rental_count},
 # отсортированный от самой сдаваемой машины к менее сдаваемой.
 def _rental_days_by_car(queryset):
     days_per_car = {}
     for rental in queryset.exclude(status='canceled'):
         days = (rental.end_date - rental.start_date).days + 1
         entry = days_per_car.setdefault(rental.car_id, {
-            'car_id': rental.car_id,
-            'car': f'{rental.car.brand} {rental.car.model_name} ({rental.car.year})',
+            'id': rental.car_id,
+            'brand': rental.car.brand,
+            'model_name': rental.car.model_name,
             'rental_days': 0,
-            'rentals_count': 0,
+            'rental_count': 0,
         })
         entry['rental_days'] += days
-        entry['rentals_count'] += 1
+        entry['rental_count'] += 1
     return sorted(days_per_car.values(), key=lambda x: x['rental_days'], reverse=True)
 
 
@@ -375,13 +376,13 @@ class FeedbackViewSet(viewsets.ModelViewSet):
     def perform_create(self, serializer):
         serializer.save(author=self.request.user)
 
-    def perform_update(self, serializer):
-        # Редактировать отзыв может только его автор или админ
-        # (participant может видеть чужой отзыв, но менять — нет)
+    def update(self, request, *args, **kwargs):
+        # Редактировать отзыв может только его автор или админ.
+        # Проверяем ДО валидации, чтобы чужой отзыв получал 403, а не 400.
         instance = self.get_object()
-        if instance.author != self.request.user and not self.request.user.is_staff:
+        if instance.author != request.user and not request.user.is_staff:
             raise PermissionDenied('Только автор отзыва или администратор может редактировать его')
-        serializer.save()
+        return super().update(request, *args, **kwargs)
 
     def perform_destroy(self, instance):
         # Удалять отзыв может только его автор или админ
@@ -429,7 +430,12 @@ class CarAvailableAPIView(generics.ListAPIView):
                 ).exclude(end_date__lt=start).exclude(start_date__gt=end
                 ).values_list('car_id', flat=True)
 
-                queryset = queryset.exclude(id__in=unavailable_car_ids)
+                # И машины, у которых владелец вручную заблокировал эти даты
+                blocked_car_ids = CarUnavailableDate.objects.filter(
+                ).exclude(end_date__lt=start).exclude(start_date__gt=end
+                ).values_list('car_id', flat=True)
+
+                queryset = queryset.exclude(id__in=unavailable_car_ids).exclude(id__in=blocked_car_ids)
             except ValueError:
                 pass
 

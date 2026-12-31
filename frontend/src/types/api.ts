@@ -153,7 +153,7 @@ export interface ComplaintCreate {
   target_user_id: number
   rental?: number
   reason: string
-  details?: string
+  description: string
 }
 
 export interface Favorite {
@@ -199,7 +199,7 @@ export interface OwnerStats {
 }
 
 export interface Analytics {
-  rentals_by_status: Record<string, number>
+  rentals_by_status: { status: string; count: number }[]
   total_rentals: number
   revenue_total?: number
   revenue_by_month?: { month: string; revenue: number }[]
@@ -216,8 +216,8 @@ export interface AdminAnalytics {
   pending_complaints: number
   rentals_by_month: { month: string; count: number }[]
   cars_by_brand: { brand: string; count: number }[]
-  rentals_by_status: Record<string, number>
-  top_cars_by_days: { id: number; brand: string; model_name: string; rental_days: number }[]
+  rentals_by_status: { status: string; count: number }[]
+  top_cars_by_days: { id: number; brand: string; model_name: string; rental_days: number; rental_count: number }[]
 }
 
 export interface Operation {

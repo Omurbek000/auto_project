@@ -10,7 +10,7 @@ const PAGE_SIZE = 12
 
 export function HomePage() {
   const [search, setSearch] = useState('')
-  const [brand, setBrand] = useState('')
+  const [city, setCity] = useState('')
   const [fuelType, setFuelType] = useState('')
   const [transmission, setTransmission] = useState('')
   const [maxPrice, setMaxPrice] = useState('')
@@ -23,11 +23,11 @@ export function HomePage() {
   const hasDates = Boolean(startDate && endDate)
 
   const { data, isPending, isError, error } = useQuery({
-    queryKey: ['cars', { debouncedSearch, brand, fuelType, transmission, maxPrice, startDate, endDate, page }],
+    queryKey: ['cars', { debouncedSearch, city, fuelType, transmission, maxPrice, startDate, endDate, page }],
     queryFn: () => {
       const params: Record<string, string | number> = {
         search: debouncedSearch,
-        brand,
+        location__icontains: city,
         fuel_type: fuelType,
         transmission,
         price_per_day__lte: maxPrice,
@@ -48,7 +48,7 @@ export function HomePage() {
   })
 
   const filtersDirty =
-    search || brand || fuelType || transmission || maxPrice || startDate || endDate
+    search || city || fuelType || transmission || maxPrice || startDate || endDate
 
   return (
     <div className="page">
@@ -88,8 +88,8 @@ export function HomePage() {
                     className="input"
                     style={{ paddingLeft: 34 }}
                     placeholder="Город (например, Москва)"
-                    value={brand}
-                    onChange={(e) => { setBrand(e.target.value); setPage(1) }}
+                    value={city}
+                    onChange={(e) => { setCity(e.target.value); setPage(1) }}
                     aria-label="Город"
                   />
                 </div>
@@ -157,7 +157,7 @@ export function HomePage() {
                   className="btn btn-ghost btn-sm"
                   onClick={() => {
                     setSearch('')
-                    setBrand('')
+                    setCity('')
                     setFuelType('')
                     setTransmission('')
                     setMaxPrice('')

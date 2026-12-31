@@ -7,6 +7,7 @@ import {
   useState,
   type ReactNode,
 } from 'react'
+import { useQueryClient } from '@tanstack/react-query'
 import { authApi } from '@/api'
 import { setUnauthorizedHandler, tokenStore } from '@/api/client'
 import type { User } from '@/types/api'
@@ -29,6 +30,7 @@ interface AuthContextValue {
 const AuthContext = createContext<AuthContextValue | null>(null)
 
 export function AuthProvider({ children }: { children: ReactNode }) {
+  const queryClient = useQueryClient()
   const [user, setUser] = useState<User | null>(null)
   const [status, setStatus] = useState<AuthStatus>('loading')
 
@@ -39,10 +41,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       setStatus('authenticated')
     } catch {
       tokenStore.clear()
+      queryClient.clear()
       setUser(null)
       setStatus('guest')
     }
-  }, [])
+  }, [queryClient])
 
   useEffect(() => {
     if (tokenStore.getAccess()) {
@@ -54,11 +57,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     setUnauthorizedHandler(() => {
+      queryClient.clear()
       setUser(null)
       setStatus('guest')
     })
     return () => setUnauthorizedHandler(null)
-  }, [])
+  }, [queryClient])
 
   const login = useCallback(async (username: string, password: string) => {
     const res = await authApi.login({ username, password })
@@ -88,9 +92,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       }
     }
     tokenStore.clear()
+    queryClient.clear()
     setUser(null)
     setStatus('guest')
-  }, [])
+  }, [queryClient])
 
   const refreshUser = useCallback(async () => {
     await loadMe()

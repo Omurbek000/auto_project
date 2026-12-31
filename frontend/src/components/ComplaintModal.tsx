@@ -13,7 +13,7 @@ import type { Rental } from '@/types/api'
 
 const schema = z.object({
   reason: z.string().min(1, 'Выберите причину'),
-  details: z.string().max(1000).optional(),
+  description: z.string().trim().min(1, 'Опишите ситуацию').max(1000),
 })
 type Form = z.infer<typeof schema>
 
@@ -43,7 +43,7 @@ export function ComplaintModal({ rental }: { rental: Rental }) {
         target_user_id: target.id,
         rental: rental.id,
         reason: data.reason,
-        details: data.details,
+        description: data.description,
       }),
     onSuccess: () => {
       toast.success('Жалоба отправлена администрации')
@@ -77,7 +77,14 @@ export function ComplaintModal({ rental }: { rental: Rental }) {
           </div>
           <div className="field">
             <label htmlFor="comp-details">Подробности</label>
-            <textarea id="comp-details" className="input" placeholder="Опишите ситуацию…" {...register('details')} />
+            <textarea
+              id="comp-details"
+              className="input"
+              placeholder="Опишите ситуацию…"
+              aria-invalid={!!errors.description}
+              {...register('description')}
+            />
+            {errors.description && <span className="field-error">{errors.description.message}</span>}
           </div>
           <div className="row" style={{ justifyContent: 'flex-end' }}>
             <button type="button" className="btn btn-ghost" onClick={() => setOpen(false)}>Отмена</button>

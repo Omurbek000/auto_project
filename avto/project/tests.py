@@ -23,6 +23,7 @@ from rest_framework.test import APITestCase
 from rest_framework_simplejwt.tokens import RefreshToken
 
 from .models import User, Car, CarImage, CarUnavailableDate, Rental, Feedback, Favorite, Chat, ChatMessage, Complaint, VerificationCode, AuditLog
+from .services import send_email, send_sms, send_email_in_background, send_sms_in_background
 
 
 def get_tokens(user):
@@ -239,6 +240,29 @@ class AuthAPITests(APITestCase):
         response = self.client.post(reverse('token_refresh'), {'refresh': tokens['refresh']})
         self.assertEqual(response.status_code, status.HTTP_200_OK)
         self.assertIn('access', response.data)
+        self.assertIn('refresh', response.data)
+
+    def test_token_refresh_rotates_refresh_token(self):
+        # Бэкенд настроен на ротацию: старый refresh попадает в blacklist,
+        # новый — работает. Фронтенд обязан сохранять новый refresh.
+        user = User.objects.create_user(username='testuser', password='testpass123', email='t@t.com')
+        tokens = get_tokens(user)
+        response = self.client.post(reverse('token_refresh'), {'refresh': tokens['refresh']})
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertNotEqual(response.data['refresh'], tokens['refresh'])
+        # Повтор со старым refresh отклоняется
+        old_response = self.client.post(reverse('token_refresh'), {'refresh': tokens['refresh']})
+        self.assertEqual(old_response.status_code, status.HTTP_401_UNAUTHORIZED)
+        # Новый refresh рабочий
+        new_response = self.client.post(reverse('token_refresh'), {'refresh': response.data['refresh']})
+        self.assertEqual(new_response.status_code, status.HTTP_200_OK)
+
+    def test_login_inactive_user_rejected(self):
+        # Заблокированный пользователь не должен получать токены
+        User.objects.create_user(username='blocked', password='testpass123', email='b@t.com', is_active=False)
+        response = self.client.post(reverse('login'), {'username': 'blocked', 'password': 'testpass123'})
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertNotIn('access', response.data)
 
 
 class UserProfileAPITests(APITestCase):
@@ -274,6 +298,18 @@ class UserProfileAPITests(APITestCase):
                                      HTTP_AUTHORIZATION=f'Bearer {self.tokens["access"]}',
                                      format='json')
         self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+
+    def test_update_profile_cannot_set_verification_flags(self):
+        # Флаги подтверждения нельзя выставить себе через PATCH профиля
+        response = self.client.patch(f'/users/{self.user.id}/',
+                                     {'is_verified': True, 'email_verified': True, 'phone_verified': True},
+                                     HTTP_AUTHORIZATION=f'Bearer {self.tokens["access"]}',
+                                     format='json')
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.user.refresh_from_db()
+        self.assertFalse(self.user.is_verified)
+        self.assertFalse(self.user.email_verified)
+        self.assertFalse(self.user.phone_verified)
 
 
 class CarAPITests(APITestCase):
@@ -317,6 +353,18 @@ class CarAPITests(APITestCase):
                                    HTTP_AUTHORIZATION=f'Bearer {self.owner_tokens["access"]}')
         self.assertEqual(response.status_code, status.HTTP_200_OK)
         self.assertEqual(len(response.data['results']), 1)
+        self.assertEqual(response.data['results'][0]['description'], 'Nice car')
+
+    def test_create_car_saves_description(self):
+        # Раньше сериализатор молча выбрасывал description — машина создавалась пустой
+        data = {**self.car_data, 'description': 'Просторный седан'}
+        response = self.client.post(reverse('car_list'), data,
+                                    HTTP_AUTHORIZATION=f'Bearer {self.owner_tokens["access"]}',
+                                    format='json')
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(response.data['description'], 'Просторный седан')
+        car = Car.objects.get(id=response.data['id'])
+        self.assertEqual(car.description, 'Просторный седан')
 
     def test_update_own_car(self):
         response = self.client.patch(f'/car/{self.car.id}/', {'price_per_day': 100},
@@ -742,6 +790,74 @@ class RentalAPITests(APITestCase):
         self.assertEqual(response.status_code, status.HTTP_200_OK)
         self.assertIn('total_price', response.data['results'][0])
 
+    def test_create_rental_own_car_forbidden(self):
+        # Владелец не может арендовать собственную машину
+        response = self.client.post(reverse('rental_list'), self.rental_data,
+                                    HTTP_AUTHORIZATION=f'Bearer {self.owner_tokens["access"]}',
+                                    format='json')
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(Rental.objects.count(), 0)
+
+    def test_patch_dates_completed_rental_forbidden(self):
+        rental = Rental.objects.create(
+            car=self.car, renter=self.renter,
+            start_date=date.today() - timedelta(days=10),
+            end_date=date.today() - timedelta(days=5),
+            total_price=300, status='completed'
+        )
+        response = self.client.patch(f'/rental/{rental.id}/',
+                                     {'end_date': (date.today() - timedelta(days=1)).isoformat()},
+                                     HTTP_AUTHORIZATION=f'Bearer {self.renter_tokens["access"]}',
+                                     format='json')
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        rental.refresh_from_db()
+        self.assertEqual(rental.end_date, date.today() - timedelta(days=5))
+
+    def test_patch_dates_canceled_rental_forbidden(self):
+        rental = Rental.objects.create(
+            car=self.car, renter=self.renter,
+            start_date=date.today() + timedelta(days=30),
+            end_date=date.today() + timedelta(days=35),
+            total_price=300, status='canceled'
+        )
+        response = self.client.patch(f'/rental/{rental.id}/',
+                                     {'start_date': (date.today() + timedelta(days=40)).isoformat(),
+                                      'end_date': (date.today() + timedelta(days=45)).isoformat()},
+                                     HTTP_AUTHORIZATION=f'Bearer {self.renter_tokens["access"]}',
+                                     format='json')
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        rental.refresh_from_db()
+        self.assertEqual(rental.start_date, date.today() + timedelta(days=30))
+
+    def test_delete_rental_recalculates_car_availability(self):
+        rental1 = Rental.objects.create(
+            car=self.car, renter=self.renter,
+            start_date=date.today() + timedelta(days=30),
+            end_date=date.today() + timedelta(days=35),
+            total_price=300, status='pending'
+        )
+        self.car.refresh_from_db()
+        self.assertFalse(self.car.is_available)
+
+        rental2 = Rental.objects.create(
+            car=self.car, renter=self.renter,
+            start_date=date.today() + timedelta(days=40),
+            end_date=date.today() + timedelta(days=45),
+            total_price=300, status='confirmed'
+        )
+        # Удаляем первую аренду, но вторая ещё активна — машина остаётся занятой
+        response = self.client.delete(f'/rental/{rental1.id}/',
+                                      HTTP_AUTHORIZATION=f'Bearer {self.renter_tokens["access"]}')
+        self.assertEqual(response.status_code, status.HTTP_204_NO_CONTENT)
+        self.car.refresh_from_db()
+        self.assertFalse(self.car.is_available)
+        # Удаляем последнюю активную аренду — машина снова доступна
+        response = self.client.delete(f'/rental/{rental2.id}/',
+                                      HTTP_AUTHORIZATION=f'Bearer {self.renter_tokens["access"]}')
+        self.assertEqual(response.status_code, status.HTTP_204_NO_CONTENT)
+        self.car.refresh_from_db()
+        self.assertTrue(self.car.is_available)
+
 
 class FeedbackAPITests(APITestCase):
     # Тесты отзывов: создание (только участники завершённой аренды),
@@ -840,6 +956,40 @@ class FeedbackAPITests(APITestCase):
         self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
         fb.refresh_from_db()
         self.assertEqual(fb.rating, 5)
+
+    def test_update_feedback_by_author(self):
+        # Автор может обновить рейтинг и комментарий своего отзыва
+        fb = Feedback.objects.create(rental=self.rental, feedback_type='car', author=self.renter, rating=5, comment='Nice')
+        response = self.client.patch(f'/feedback/{fb.id}/', {'rating': 4, 'comment': 'Updated'},
+                                     HTTP_AUTHORIZATION=f'Bearer {self.renter_tokens["access"]}', format='json')
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        fb.refresh_from_db()
+        self.assertEqual(fb.rating, 4)
+        self.assertEqual(fb.comment, 'Updated')
+
+    def test_update_feedback_cannot_switch_to_non_completed_rental(self):
+        # При PATCH нельзя подменить аренду на незавершённую — иначе проверка
+        # статуса пропускается и отзыв привязывается к активной аренде
+        fb = Feedback.objects.create(rental=self.rental, feedback_type='car', author=self.renter, rating=5, comment='Nice')
+        active_rental = Rental.objects.create(
+            car=self.car, renter=self.renter,
+            start_date=date.today(), end_date=date.today() + timedelta(days=2),
+            total_price=100, status='active'
+        )
+        response = self.client.patch(f'/feedback/{fb.id}/', {'rental_id': active_rental.id},
+                                     HTTP_AUTHORIZATION=f'Bearer {self.renter_tokens["access"]}', format='json')
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        fb.refresh_from_db()
+        self.assertEqual(fb.rental_id, self.rental.id)
+
+    def test_update_feedback_cannot_change_type_to_foreign(self):
+        # Нельзя поменять тип отзыва на «о водителе», если автор — арендатор
+        fb = Feedback.objects.create(rental=self.rental, feedback_type='car', author=self.renter, rating=5, comment='Nice')
+        response = self.client.patch(f'/feedback/{fb.id}/', {'feedback_type': 'renter'},
+                                     HTTP_AUTHORIZATION=f'Bearer {self.renter_tokens["access"]}', format='json')
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        fb.refresh_from_db()
+        self.assertEqual(fb.feedback_type, 'car')
 
 
 class FavoriteAPITests(APITestCase):
@@ -1171,6 +1321,24 @@ class AvailableCarAPITests(APITestCase):
         self.assertEqual(response.status_code, status.HTTP_200_OK)
         self.assertIn(self.car.id, [c['id'] for c in response.data['results']])
 
+    def test_available_cars_blocked_dates_excluded(self):
+        # Даты, которые владелец заблокировал вручную, тоже исключают машину
+        start = date.today() + timedelta(days=20)
+        end = date.today() + timedelta(days=25)
+        CarUnavailableDate.objects.create(car=self.car, start_date=start, end_date=end, reason='Ремонт')
+        response = self.client.get(
+            f'{reverse("car_available")}?start_date={start.isoformat()}&end_date={end.isoformat()}'
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertNotIn(self.car.id, [c['id'] for c in response.data['results']])
+        # На другие даты машина по-прежнему доступна
+        free_start = date.today() + timedelta(days=10)
+        free_end = date.today() + timedelta(days=15)
+        response = self.client.get(
+            f'{reverse("car_available")}?start_date={free_start.isoformat()}&end_date={free_end.isoformat()}'
+        )
+        self.assertIn(self.car.id, [c['id'] for c in response.data['results']])
+
 
 class StatsAPITests(APITestCase):
     # Тесты статистики: глобальная доступна всем,
@@ -1338,10 +1506,15 @@ class AnalyticsAPITests(APITestCase):
         self.assertIn('rentals_by_status', response.data)
         self.assertIn('revenue_by_month', response.data)
         self.assertIn('cars_by_brand', response.data)
-        # Сдаваемость: машина сдавалась 5 дней, 1 аренда
+        # Сдаваемость: машина сдавалась 5 дней, 1 аренда.
+        # Ключи соответствуют CarListSerializer (id, brand, model_name).
         self.assertIn('cars_rental_days', response.data)
-        self.assertEqual(response.data['cars_rental_days'][0]['rental_days'], 5)
-        self.assertEqual(response.data['cars_rental_days'][0]['rentals_count'], 1)
+        car_stats = response.data['cars_rental_days'][0]
+        self.assertEqual(car_stats['rental_days'], 5)
+        self.assertEqual(car_stats['rental_count'], 1)
+        self.assertEqual(car_stats['id'], self.car.id)
+        self.assertEqual(car_stats['brand'], 'Toyota')
+        self.assertEqual(car_stats['model_name'], 'Camry')
 
     def test_admin_analytics(self):
         response = self.client.get(reverse('admin_analytics'),
@@ -1355,7 +1528,11 @@ class AnalyticsAPITests(APITestCase):
         self.assertNotIn('revenue_by_month', response.data)
         # Топ машин по дням на всей платформе
         self.assertIn('top_cars_by_days', response.data)
-        self.assertEqual(response.data['top_cars_by_days'][0]['rental_days'], 5)
+        top_car = response.data['top_cars_by_days'][0]
+        self.assertEqual(top_car['rental_days'], 5)
+        self.assertEqual(top_car['rental_count'], 1)
+        self.assertEqual(top_car['brand'], 'Toyota')
+        self.assertEqual(top_car['model_name'], 'Camry')
         self.assertEqual(response.data['rental_days_total'], 5)
 
     def test_admin_analytics_forbidden_for_regular_user(self):
@@ -1474,3 +1651,44 @@ class AuditLogAPITests(APITestCase):
                                      HTTP_AUTHORIZATION=f'Bearer {user_tokens["access"]}', format='json')
         self.assertEqual(response.status_code, status.HTTP_200_OK)
         self.assertEqual(AuditLog.objects.count(), 0)
+
+
+class NotificationBackgroundTests(TestCase):
+    # Тесты фоновых уведомлений: письма и SMS отправляются только после
+    # коммита транзакции и в отдельном потоке, чтобы не тормозить запросы.
+
+    @mock.patch('project.services.run_in_background')
+    def test_send_email_in_background_after_commit(self, mock_bg):
+        with self.captureOnCommitCallbacks(execute=True):
+            send_email_in_background('Тема', 'Текст', ['user@t.com'])
+        mock_bg.assert_called_once_with(send_email, 'Тема', 'Текст', ['user@t.com'])
+
+    @mock.patch('project.services.run_in_background')
+    def test_send_sms_in_background_after_commit(self, mock_bg):
+        with self.captureOnCommitCallbacks(execute=True):
+            send_sms_in_background('+996700000000', 'Привет')
+        mock_bg.assert_called_once_with(send_sms, '+996700000000', 'Привет')
+
+    @mock.patch('project.services.run_in_background')
+    def test_rental_creation_schedules_notifications_after_commit(self, mock_bg):
+        owner = User.objects.create_user(username='owner', password='pass123', is_owner=True,
+                                         email='o@t.com', phone_number='+996700000001')
+        renter = User.objects.create_user(username='renter', password='pass123',
+                                          email='r@t.com', phone_number='+996700000002')
+        car = Car.objects.create(
+            owner=owner, brand='Toyota', model_name='Camry', year=2020,
+            fuel_type='petrol', transmission='auto', mileage=50000,
+            price_per_day=50, description='', location='Moscow'
+        )
+        with self.captureOnCommitCallbacks(execute=True):
+            Rental.objects.create(
+                car=car, renter=renter,
+                start_date=date.today() + timedelta(days=30),
+                end_date=date.today() + timedelta(days=35),
+                total_price=300, status='pending'
+            )
+        # Письмо владельцу + SMS владельцу
+        self.assertEqual(mock_bg.call_count, 2)
+        sent_funcs = [call.args[0] for call in mock_bg.call_args_list]
+        self.assertIn(send_email, sent_funcs)
+        self.assertIn(send_sms, sent_funcs)

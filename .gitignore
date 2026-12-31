@@ -9,7 +9,6 @@ media/
 
 # Secrets
 .env
-.env.example
 
 # Logs
 logs

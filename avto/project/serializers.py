@@ -50,6 +50,9 @@ class CustomLoginSerializer(serializers.Serializer):
         if not user.check_password(password):
             raise serializers.ValidationError({'password': 'Неверный пароль'})
 
+        if not user.is_active:
+            raise serializers.ValidationError({'username': 'Пользователь заблокирован'})
+
         self.context['user'] = user
         return data
 
@@ -106,6 +109,8 @@ class UserSerializer(serializers.ModelSerializer):
             'renter_rating', 'renter_rating_count', 'owner_rating', 'owner_rating_count',
             'created_date'
         ]
+        # Флаги подтверждения меняет только система (коды, админ) — не сам пользователь
+        read_only_fields = ['email_verified', 'phone_verified', 'is_verified', 'created_date']
 
 
 # Сериализатор для массовой загрузки фото
@@ -175,7 +180,7 @@ class CarListSerializer(serializers.ModelSerializer):
         model = Car
         fields = [
             'id', 'brand', 'model_name', 'year', 'fuel_type', 'transmission',
-            'mileage', 'price_per_day', 'location', 'image', 'images',
+            'mileage', 'price_per_day', 'description', 'location', 'image', 'images',
             'owner', 'owner_id', 'is_available', 'average_rating', 'feedbacks_count',
             'min_age', 'min_driving_experience', 'deposit', 'created_date',
         ]
@@ -305,6 +310,12 @@ class RentalListSerializer(serializers.ModelSerializer):
         return fields
 
     def validate(self, data):
+        # Нельзя арендовать собственную машину (защита от самобронирования)
+        request = self.context.get('request')
+        car = data.get('car')
+        if not self.instance and car and request and car.owner_id == request.user.id:
+            raise serializers.ValidationError({'car_id': 'Нельзя арендовать собственную машину'})
+
         # Проверка дат и доступности автомобиля (общая логика — в validate_rental_dates)
         return validate_rental_dates(data, self.instance)
 
@@ -343,6 +354,14 @@ class RentalDetailSerializer(serializers.ModelSerializer):
         return fields
 
     def validate(self, data):
+        # Даты завершённой или отменённой аренды менять нельзя
+        if self.instance and self.instance.status in ['completed', 'canceled'] and (
+            'start_date' in data or 'end_date' in data
+        ):
+            raise serializers.ValidationError(
+                'Нельзя изменять даты завершённой или отменённой аренды'
+            )
+
         # Проверка пересечений дат при продлении/изменении аренды
         return validate_rental_dates(data, self.instance)
 
@@ -374,14 +393,13 @@ class FeedbackSerializer(serializers.ModelSerializer):
         read_only_fields = ['author']
 
     def validate(self, data):
-        # Проверка: отзыв только для завершённой аренды, и только участник может писать
+        # Проверка: отзыв только для завершённой аренды, и только участник может писать.
+        # При PATCH недостающие поля берём из текущего отзыва, чтобы подменой
+        # rental_id или feedback_type нельзя было обойти проверки.
         request = self.context.get('request')
-        rental = data.get('rental')
-        feedback_type = data.get('feedback_type')
+        rental = data.get('rental') or (self.instance.rental if self.instance else None)
+        feedback_type = data.get('feedback_type') or (self.instance.feedback_type if self.instance else None)
 
-        # Эти проверки актуальны только при создании отзыва (или когда rental/тип
-        # явно переданы). При частичном обновлении (PATCH) rental может быть None —
-        # тогда за права отвечает views.perform_update (только автор или админ)
         if rental and feedback_type:
             if rental.status != 'completed':
                 raise serializers.ValidationError('Вы можете оставлять отзывы только для завершенных аренд')
@@ -395,8 +413,13 @@ class FeedbackSerializer(serializers.ModelSerializer):
             else:
                 raise serializers.ValidationError('Неверный тип отзыва')
 
-            # Проверка на повторный отзыв
-            if Feedback.objects.filter(rental=rental, feedback_type=feedback_type, author=request.user).exists():
+            # Проверка на повторный отзыв (при редактировании не считаем сам отзыв дублем)
+            duplicates = Feedback.objects.filter(
+                rental=rental, feedback_type=feedback_type, author=request.user
+            )
+            if self.instance:
+                duplicates = duplicates.exclude(pk=self.instance.pk)
+            if duplicates.exists():
                 raise serializers.ValidationError('Вы уже оставили отзыв')
 
         return data

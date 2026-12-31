@@ -90,7 +90,8 @@ export function CarDetailPage() {
 
   const days = useMemo(() => {
     if (!pick.start || !pick.end) return 0
-    return dayjs(pick.end).diff(dayjs(pick.start), 'day')
+    // Обе даты включительно — как считает бэкенд: (end - start).days + 1
+    return dayjs(pick.end).diff(dayjs(pick.start), 'day') + 1
   }, [pick])
 
   const total = useMemo(() => {

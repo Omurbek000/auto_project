@@ -3,7 +3,9 @@
 
 from django.conf import settings
 from django.core.mail import send_mail
+from django.db import transaction
 import logging
+import threading
 
 logger = logging.getLogger(__name__)
 
@@ -23,6 +25,24 @@ def send_email(subject, message, recipient_list):
         logger.warning(f'[EMAIL] Ошибка отправки на {recipient_list}: {e}')
         print(f'[EMAIL] To: {recipient_list} | Subject: {subject} | Message: {message}')
         return False
+
+
+# Запуск функции в фоновом потоке — чтобы письма и SMS не тормозили HTTP-запрос.
+def run_in_background(func, *args, **kwargs):
+    threading.Thread(target=func, args=args, kwargs=kwargs, daemon=True).start()
+
+
+# Уведомления отправляем только после успешного коммита транзакции и в фоне.
+def send_email_in_background(subject, message, recipient_list):
+    transaction.on_commit(
+        lambda: run_in_background(send_email, subject, message, recipient_list)
+    )
+
+
+def send_sms_in_background(phone_number, message):
+    transaction.on_commit(
+        lambda: run_in_background(send_sms, phone_number, message)
+    )
 
 
 # Запись действия в журнал аудита (AuditLog).
