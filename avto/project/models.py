@@ -3,8 +3,10 @@
 
 from django.db import models
 from django.contrib.auth.models import AbstractUser
-from django.db.models import Avg
+from django.db.models import Avg, Q
+from django.db.models.functions import Lower
 from datetime import date
+import uuid
 from phonenumber_field.modelfields import PhoneNumberField
 from django.core.validators import MinValueValidator, MaxValueValidator
 
@@ -50,6 +52,17 @@ class User(AbstractUser):
     phone_verified = models.BooleanField(default=False)                          # Телефон подтверждён?
     is_verified = models.BooleanField(default=False)                             # Личность подтверждена?
     created_date = models.DateTimeField(auto_now_add=True)                       # Дата регистрации
+
+    class Meta:
+        constraints = [
+            # Email уникален без учёта регистра; пустые email разрешены
+            # (пользователи, созданные без почты, не конфликтуют между собой).
+            models.UniqueConstraint(
+                Lower('email'),
+                condition=~Q(email=''),
+                name='unique_user_email_ci',
+            ),
+        ]
 
     def __str__(self):
         # Что показывать в админке и при выводе объекта
@@ -103,7 +116,7 @@ class Car(models.Model):
     mileage = models.PositiveIntegerField()                               # Пробег (км)
     price_per_day = models.DecimalField(max_digits=10, decimal_places=2)  # Цена за сутки
     description = models.TextField()                                      # Описание
-    location = models.CharField(max_length=255)                           # Локация (город/адрес)
+    location = models.CharField(max_length=255, db_index=True)            # Локация (город/адрес)
     image = models.ImageField(upload_to='car_images/', blank=True, null=True)  # Главное фото
     owner = models.ForeignKey(User, on_delete=models.CASCADE, related_name='cars')  # Владелец (кто сдаёт)
     is_available = models.BooleanField(default=True)                      # Доступна ли сейчас
@@ -167,11 +180,151 @@ class Rental(models.Model):
     start_date = models.DateField()                                     # Дата начала аренды
     end_date = models.DateField()                                       # Дата окончания
     total_price = models.DecimalField(max_digits=10, decimal_places=2)  # Итоговая цена
-    status = models.CharField(max_length=15, choices=RENTAL_STATUS_CHOICES, default='pending')
+    status = models.CharField(max_length=15, choices=RENTAL_STATUS_CHOICES, default='pending', db_index=True)
     created_date = models.DateTimeField(auto_now_add=True)
 
     def __str__(self):
         return f"{self.renter} → {self.car} ({self.status})"
+
+    @property
+    def latest_payment(self):
+        # Последний созданный платёж по аренде (или None, если оплат ещё не было)
+        return self.payments.order_by('-created_date', '-id').first()
+
+    @property
+    def payment_status(self):
+        # Статус последнего платежа для отображения в интерфейсе
+        payment = self.latest_payment
+        return payment.status if payment else None
+
+    @property
+    def is_paid(self):
+        # Аренда считается оплаченной, только если есть успешный платёж ЮKassa
+        return self.payments.filter(status='succeeded').exists()
+
+    @property
+    def paid_payment(self):
+        # Последний успешный платёж по аренде (или None, если оплаты не было)
+        return self.payments.filter(status='succeeded').order_by('-created_date', '-id').first()
+
+    @property
+    def latest_refund(self):
+        # Последняя попытка возврата по любому платежу аренды
+        return Refund.objects.filter(payment__rental_id=self.id).order_by('-created_date', '-id').first()
+
+    @property
+    def refund_status(self):
+        # Статус последнего возврата для отображения в интерфейсе
+        refund = self.latest_refund
+        return refund.status if refund else None
+
+    @property
+    def is_refunded(self):
+        # Деньги возвращены, если есть успешный возврат по платежу аренды
+        return Refund.objects.filter(payment__rental_id=self.id, status='succeeded').exists()
+
+    class Meta:
+        ordering = ['-created_date']
+
+
+# Статусы платежа. Значения совпадают со статусами API ЮKassa (v3):
+# pending — платёж создан и ждёт оплаты пользователем;
+# waiting_for_capture — деньги списаны, но платёж ещё не подтверждён магазином;
+# succeeded — платёж успешно завершён, аренду можно начинать;
+# canceled — платёж отменён пользователем или ЮKassa;
+# failed — локальная ошибка интеграции (нет связи с ЮKassa, неверный ответ и т.п.).
+PAYMENT_STATUS_CHOICES = (
+    ('pending', 'pending'),
+    ('waiting_for_capture', 'waiting_for_capture'),
+    ('succeeded', 'succeeded'),
+    ('canceled', 'canceled'),
+    ('failed', 'failed'),
+)
+
+# Статусы, при которых смена дат аренды запрещена: платёж уже создан в ЮKassa
+PAYMENT_ACTIVE_STATUSES = ('pending', 'waiting_for_capture', 'succeeded')
+
+
+# Платёж ЮKassa, привязанный к аренде.
+# Одна аренда может иметь несколько платежей: если пользователь отменил оплату
+# или платёж не создался, при следующей попытке создаётся новая запись.
+class Payment(models.Model):
+    rental = models.ForeignKey(Rental, on_delete=models.CASCADE, related_name='payments')
+    # ID платежа в ЮKassa (формат UUID). Пустой, пока ЮKassa не вернула ответ.
+    yookassa_payment_id = models.CharField(max_length=64, unique=True, null=True, blank=True, db_index=True)
+    # Ключ идемпотентности: защищает от создания дублей при повторных запросах
+    idempotence_key = models.UUIDField(default=uuid.uuid4, unique=True, editable=False)
+    amount = models.DecimalField(max_digits=10, decimal_places=2)
+    currency = models.CharField(max_length=3, default='RUB')
+    status = models.CharField(max_length=24, choices=PAYMENT_STATUS_CHOICES, default='pending', db_index=True)
+    # Ссылка на страницу оплаты ЮKassa, куда перенаправляется пользователь
+    confirmation_url = models.URLField(max_length=1000, blank=True, default='')
+    error_message = models.TextField(blank=True, default='')
+    paid_at = models.DateTimeField(null=True, blank=True)
+    created_date = models.DateTimeField(auto_now_add=True)
+    updated_date = models.DateTimeField(auto_now=True)
+
+    def __str__(self):
+        return f"Payment #{self.id} ({self.status}) для аренды #{self.rental_id}"
+
+    @property
+    def latest_refund(self):
+        # Последняя созданная попытка возврата по этому платежу
+        return self.refunds.order_by('-created_date', '-id').first()
+
+    @property
+    def refund_status(self):
+        refund = self.latest_refund
+        return refund.status if refund else None
+
+    @property
+    def refund_amount(self):
+        refund = self.latest_refund
+        return refund.amount if refund else None
+
+    @property
+    def refund_id(self):
+        refund = self.latest_refund
+        return refund.yookassa_refund_id if refund else None
+
+    class Meta:
+        ordering = ['-created_date']
+
+
+# Статусы возврата. Значения совпадают со статусами возврата API ЮKassa (v3):
+# pending — возврат создан и обрабатывается;
+# succeeded — деньги вернулись плательщику;
+# canceled — возврат отменён ЮKassa (можно попробовать снова);
+# failed — локальная ошибка интеграции (нет связи, неверный ответ и т.п.).
+REFUND_STATUS_CHOICES = (
+    ('pending', 'pending'),
+    ('succeeded', 'succeeded'),
+    ('canceled', 'canceled'),
+    ('failed', 'failed'),
+)
+
+
+# Возврат денег по успешному платежу ЮKassa.
+# Обычно создаётся автоматически при отмене оплаченной аренды.
+# По одному платежу может быть несколько попыток: активная повторно используется,
+# failed повторяется с тем же ключом идемпотентности, чтобы не вернуть деньги
+# дважды, а после canceled создаётся новая запись с новым ключом.
+class Refund(models.Model):
+    payment = models.ForeignKey(Payment, on_delete=models.CASCADE, related_name='refunds')
+    # ID возврата в ЮKassa. Пустой, пока ЮKassa не вернула ответ.
+    yookassa_refund_id = models.CharField(max_length=64, unique=True, null=True, blank=True, db_index=True)
+    # Ключ идемпотентности: защищает от двойного возврата при повторе запроса
+    idempotence_key = models.UUIDField(default=uuid.uuid4, unique=True, editable=False)
+    amount = models.DecimalField(max_digits=10, decimal_places=2)
+    currency = models.CharField(max_length=3, default='RUB')
+    status = models.CharField(max_length=20, choices=REFUND_STATUS_CHOICES, default='pending', db_index=True)
+    error_message = models.TextField(blank=True, default='')
+    refunded_at = models.DateTimeField(null=True, blank=True)
+    created_date = models.DateTimeField(auto_now_add=True)
+    updated_date = models.DateTimeField(auto_now=True)
+
+    def __str__(self):
+        return f"Refund #{self.id} ({self.status}) для платежа #{self.payment_id}"
 
     class Meta:
         ordering = ['-created_date']
@@ -281,6 +434,7 @@ class VerificationCode(models.Model):
     code = models.CharField(max_length=6)                                    # 6-значный код
     verification_type = models.CharField(max_length=20, choices=VERIFICATION_TYPE_CHOICES)
     is_used = models.BooleanField(default=False)                             # Использован?
+    attempts = models.PositiveSmallIntegerField(default=0)                   # Неудачные попытки ввода
     expires_at = models.DateTimeField()                                      # До какого времени действителен
     created_date = models.DateTimeField(auto_now_add=True)
 

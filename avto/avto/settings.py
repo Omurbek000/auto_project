@@ -23,16 +23,35 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 # See https://docs.djangoproject.com/en/5.2/howto/deployment/checklist/
 
 load_dotenv()
+
+
+def env_bool(name, default=False):
+    value = os.getenv(name)
+    if value is None:
+        return default
+    return value.strip().lower() in ('1', 'true', 'yes', 'on')
+
+
+def env_list(name, default):
+    value = os.getenv(name)
+    if value is None:
+        return default
+    return [item.strip() for item in value.split(',') if item.strip()]
+
+
 SECRET_KEY = os.getenv("SECRET_KEY")
 if not SECRET_KEY:
     raise ImproperlyConfigured(
         "SECRET_KEY не задан. Скопируйте .env.example в .env и укажите SECRET_KEY."
     )
 
-# SECURITY WARNING: don't run with debug turned on in production!
-DEBUG = True
+DEBUG = env_bool('DEBUG', True)
 
-ALLOWED_HOSTS = ['localhost', '127.0.0.1']
+# Показывать Swagger /docs/. По умолчанию включён только в DEBUG;
+# на проде выключен, если явно не задать ENABLE_API_DOCS=True.
+ENABLE_API_DOCS = env_bool('ENABLE_API_DOCS', DEBUG)
+
+ALLOWED_HOSTS = env_list('ALLOWED_HOSTS', ['localhost', '127.0.0.1'])
 
 
 # Application definition
@@ -90,16 +109,30 @@ WSGI_APPLICATION = 'avto.wsgi.application'
 # Database
 # https://docs.djangoproject.com/en/5.2/ref/settings/#databases
 
-DATABASES = {
-    'default': {
-        'ENGINE': 'django.db.backends.sqlite3',
-        'NAME': BASE_DIR / 'db.sqlite3',
-        # Каждый HTTP-запрос выполняется в одной транзакции. Нужно для
-        # select_for_update() при бронировании: пока первый запрос не закоммитится,
-        # второй «ждёт» и уже видит его бронь — защита от двойного бронирования.
-        'ATOMIC_REQUESTS': True,
+# Каждый HTTP-запрос выполняется в одной транзакции. Нужно для
+# select_for_update() при бронировании: пока первый запрос не закоммитится,
+# второй «ждёт» и уже видит его бронь — защита от двойного бронирования.
+if os.getenv('POSTGRES_DB'):
+    DATABASES = {
+        'default': {
+            'ENGINE': 'django.db.backends.postgresql',
+            'NAME': os.getenv('POSTGRES_DB'),
+            'USER': os.getenv('POSTGRES_USER', 'postgres'),
+            'PASSWORD': os.getenv('POSTGRES_PASSWORD', ''),
+            'HOST': os.getenv('POSTGRES_HOST', 'localhost'),
+            'PORT': os.getenv('POSTGRES_PORT', '5432'),
+            'CONN_MAX_AGE': 60,
+            'ATOMIC_REQUESTS': True,
+        }
     }
-}
+else:
+    DATABASES = {
+        'default': {
+            'ENGINE': 'django.db.backends.sqlite3',
+            'NAME': BASE_DIR / 'db.sqlite3',
+            'ATOMIC_REQUESTS': True,
+        }
+    }
 
 
 # Password validation
@@ -124,7 +157,7 @@ AUTH_PASSWORD_VALIDATORS = [
 # Internationalization
 # https://docs.djangoproject.com/en/5.2/topics/i18n/
 
-LANGUAGE_CODE = 'en-us'
+LANGUAGE_CODE = 'ru'
 
 TIME_ZONE = 'UTC'
 
@@ -136,10 +169,32 @@ USE_TZ = True
 # Static files (CSS, JavaScript, Images)
 # https://docs.djangoproject.com/en/5.2/howto/static-files/
 
-STATIC_URL = 'static/'
+STATIC_URL = '/static/'
+STATIC_ROOT = BASE_DIR / 'staticfiles'
 
 MEDIA_URL = '/media/'
-MEDIA_ROOT = BASE_DIR / 'media'
+MEDIA_ROOT = Path(os.getenv('MEDIA_ROOT', str(BASE_DIR / 'media')))
+
+DJANGO_ADMIN_URL = os.getenv('DJANGO_ADMIN_URL', 'admin/')
+
+if not DEBUG:
+    SECURE_SSL_REDIRECT = env_bool('SECURE_SSL_REDIRECT', True)
+    SESSION_COOKIE_SECURE = env_bool('SESSION_COOKIE_SECURE', True)
+    CSRF_COOKIE_SECURE = env_bool('CSRF_COOKIE_SECURE', True)
+    SECURE_HSTS_SECONDS = int(os.getenv('SECURE_HSTS_SECONDS', '31536000'))
+    SECURE_HSTS_INCLUDE_SUBDOMAINS = True
+    SECURE_HSTS_PRELOAD = True
+    SECURE_CONTENT_TYPE_NOSNIFF = True
+    SECURE_REFERRER_POLICY = 'same-origin'
+    X_FRAME_OPTIONS = 'DENY'
+    SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
+    # /health/ должен отвечать по HTTP внутри контейнера без редиректа на HTTPS
+    SECURE_REDIRECT_EXEMPT = [r'^health/$']
+
+CSRF_TRUSTED_ORIGINS = env_list(
+    'CSRF_TRUSTED_ORIGINS',
+    ['http://localhost:5173', 'http://127.0.0.1:5173'],
+)
 
 # Default primary key field type
 # https://docs.djangoproject.com/en/5.2/ref/settings/#default-auto-field
@@ -165,11 +220,19 @@ TWILIO_ACCOUNT_SID = os.getenv('TWILIO_ACCOUNT_SID')
 TWILIO_AUTH_TOKEN = os.getenv('TWILIO_AUTH_TOKEN')
 TWILIO_PHONE_NUMBER = os.getenv('TWILIO_PHONE_NUMBER')
 
+# Celery (опционально): если CELERY_BROKER_URL задан, email/SMS уходят в очередь;
+# иначе используются фоновые потоки внутри процесса (dev и тесты).
+CELERY_BROKER_URL = os.getenv('CELERY_BROKER_URL', '')
+CELERY_RESULT_BACKEND = os.getenv('CELERY_RESULT_BACKEND') or None
+CELERY_TASK_IGNORE_RESULT = True
+CELERY_TIMEZONE = TIME_ZONE
+CELERY_TASK_ALWAYS_EAGER = env_bool('CELERY_TASK_ALWAYS_EAGER', False)
+
 # CORS
-CORS_ALLOWED_ORIGINS = [
-    "http://localhost:5173",
-    "http://127.0.0.1:5173",
-]
+CORS_ALLOWED_ORIGINS = env_list(
+    'CORS_ALLOWED_ORIGINS',
+    ['http://localhost:5173', 'http://127.0.0.1:5173'],
+)
 
 # REST Framework
 REST_FRAMEWORK = {
@@ -184,6 +247,7 @@ REST_FRAMEWORK = {
     'DEFAULT_THROTTLE_RATES': {
         'anon': '100/hour',
         'user': '1000/hour',
+        'chat_message': '30/min',
     },
 }
 
@@ -198,3 +262,42 @@ SIMPLE_JWT = {
     "UPDATE_LAST_LOGIN": True,
     "AUTH_HEADER_TYPES": ("Bearer",),
 }
+
+# ==================== ЮKassa (онлайн-оплата аренды) ====================
+# Инструкция по подключению:
+# 1. Зарегистрируйте магазин в личном кабинете ЮKassa: https://yookassa.ru/my
+#    Для проверки используйте тестовый магазин (в кабинете есть тестовые карты).
+# 2. В разделе «Настройки → Магазин» скопируйте shopId и секретный ключ
+#    (секретный ключ показывается один раз — храните его только в .env,
+#    не добавляйте в git и не публикуйте в переписке/логах).
+# 3. Заполните переменные окружения в файле .env (локально) или
+#    .env.production (на сервере):
+#       YOOKASSA_SHOP_ID=123456
+#       YOOKASSA_SECRET_KEY=live_... или test_...
+#       YOOKASSA_RETURN_URL=https://<ваш-домен>/rentals
+# 4. В личном кабинете ЮKassa укажите HTTP-уведомления (webhook):
+#       https://<ваш-домен>/payments/yookassa/webhook/
+#    Включите события: payment.succeeded, payment.canceled,
+#    refund.succeeded, refund.canceled
+#    (можно также payment.waiting_for_capture — сервер сам перепроверит платёж/возврат).
+#    Локально webhook недоступен из интернета: пользуйтесь кнопками
+#    «Проверить оплату» и «Проверить возврат» в интерфейсе.
+# 5. Перезапустите backend (и worker, если он запущен): docker compose ... up -d.
+#
+# Если YOOKASSA_SHOP_ID или YOOKASSA_SECRET_KEY пустые — онлайн-оплата
+# выключена: аренда стартует как раньше, без требования платежа. Это удобно
+# для локальной разработки и автотестов. После заполнения обоих ключей
+# старт аренды (/rental/<id>/start/) требует успешный платёж.
+# Проверить, что оплата включилась, можно в GET /rental/<id>/ — поле
+# payments_enabled: true.
+YOOKASSA_SHOP_ID = os.environ.get('YOOKASSA_SHOP_ID', '').strip()
+YOOKASSA_SECRET_KEY = os.environ.get('YOOKASSA_SECRET_KEY', '').strip()
+# Базовый адрес API ЮKassa (v3). Менять не нужно, кроме случаев прокси/тестов.
+YOOKASSA_API_URL = os.environ.get('YOOKASSA_API_URL', 'https://api.yookassa.ru/v3').rstrip('/')
+# Куда ЮKassa вернёт пользователя после оплаты (страница «Мои аренды»).
+YOOKASSA_RETURN_URL = os.environ.get('YOOKASSA_RETURN_URL', 'http://localhost:5173/rentals').strip()
+# Таймаут HTTP-запросов к API ЮKassa в секундах.
+try:
+    YOOKASSA_TIMEOUT = int(os.environ.get('YOOKASSA_TIMEOUT', '15'))
+except ValueError:
+    YOOKASSA_TIMEOUT = 15

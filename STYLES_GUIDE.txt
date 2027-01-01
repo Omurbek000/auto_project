@@ -1,6 +1,6 @@
 === СПРАВОЧНИК ПО СТИЛЯМ И КОМПОНЕНТАМ ФРОНТЕНДА ===
 Проект: AVTO — платформа аренды автомобилей
-Технологии: React 18 + TypeScript + Vite, @tanstack/react-query,
+Технологии: React 19 + TypeScript + Vite, @tanstack/react-query,
 lucide-react (иконки), recharts (графики), dayjs, react-hook-form + zod.
 Все стили в ОДНОМ файле: frontend/src/index.css
 

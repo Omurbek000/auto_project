@@ -92,6 +92,24 @@ export interface CarCreate {
   deposit?: string
 }
 
+export type PaymentStatus = 'pending' | 'waiting_for_capture' | 'succeeded' | 'canceled' | 'failed'
+export type RefundStatus = 'pending' | 'succeeded' | 'canceled' | 'failed'
+
+export interface Payment {
+  id: number
+  status: PaymentStatus
+  amount: string
+  currency: string
+  confirmation_url: string
+  paid_at: string | null
+  error_message: string
+  created_date: string
+  updated_date: string
+  refund_status: RefundStatus | null
+  refund_amount: string | null
+  refund_id: string | null
+}
+
 export interface Rental {
   id: number
   car: Car
@@ -101,6 +119,11 @@ export interface Rental {
   total_price: string
   status: RentalStatus
   created_date: string
+  payment_status: PaymentStatus | null
+  is_paid: boolean
+  refund_status: RefundStatus | null
+  is_refunded: boolean
+  payments_enabled: boolean
 }
 
 export interface RentalCreate {

@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: avto
+    env:
+      SECRET_KEY: ci-secret-key
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: requirements.txt
+      - name: Установить зависимости
+        run: pip install -r ../requirements.txt
+      - name: Проверить конфигурацию
+        run: |
+          python manage.py check
+          python manage.py makemigrations --check --dry-run
+      - name: Запустить тесты
+        run: python manage.py test --verbosity 1
+
+  frontend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Установить зависимости
+        run: npm ci
+      - name: Линтер
+        run: npm run lint
+      - name: Тесты
+        run: npm test
+      - name: Сборка
+        run: npm run build

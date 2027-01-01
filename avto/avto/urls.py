@@ -18,9 +18,12 @@ from django.contrib import admin
 from django.urls import path, include, re_path
 from django.conf import settings
 from django.conf.urls.static import static
+from django.http import Http404
 from drf_yasg import openapi
 from rest_framework import permissions
 from drf_yasg.views import get_schema_view
+
+from .views import health_check
 
 schema_view = get_schema_view(
     openapi.Info(
@@ -32,11 +35,21 @@ schema_view = get_schema_view(
     permission_classes=(permissions.AllowAny,),
 )
 
+
+# Swagger доступен только при ENABLE_API_DOCS=True (по умолчанию = DEBUG).
+# На проде документация закрыта, чтобы не раскрывать все эндпоинты.
+def api_docs_view(request):
+    if not settings.ENABLE_API_DOCS:
+        raise Http404('Документация API отключена')
+    return schema_view.with_ui('swagger', cache_timeout=0)(request)
+
+
 urlpatterns = [
     # ВАЖНО: include проекта идёт ДО admin.site.urls.
     # Иначе админ-эндпоинты API (/admin/users/, /admin/analytics/) будут
     # перехватываться админкой Django и возвращать 404.
+    path('health/', health_check, name='health'),
     path('', include('project.urls')),
-    path('admin/', admin.site.urls),
-    path('docs/', schema_view.with_ui('swagger', cache_timeout=0), name='schema-swagger-ui'),
+    path(settings.DJANGO_ADMIN_URL, admin.site.urls),
+    path('docs/', api_docs_view, name='schema-swagger-ui'),
 ] + static(settings.MEDIA_URL, document_root=settings.MEDIA_ROOT)

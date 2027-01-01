@@ -8,30 +8,37 @@ from django.utils import timezone
 from calendar import monthrange
 
 from django.contrib.auth.models import AnonymousUser
-from django.db.models import Sum, Count, Avg, Q
-from django.db.models.functions import TruncMonth
+from django.db.models import Sum, Count, Avg, Q, F, Value, IntegerField, CharField, DecimalField
+from django.db.models.functions import Concat, TruncMonth
 from django_filters.rest_framework import DjangoFilterBackend
 from rest_framework import viewsets, generics, permissions, status
 from rest_framework.exceptions import ValidationError, PermissionDenied
 from rest_framework.filters import SearchFilter
 from rest_framework.response import Response
+from rest_framework.throttling import ScopedRateThrottle
 from rest_framework_simplejwt.tokens import RefreshToken
 
 from .filters import CarFilter, RentalFilter, FeedbackFilter
-from .models import Car, CarImage, CarUnavailableDate, Rental, Feedback, VerificationCode, User, Complaint, Chat, ChatMessage, Favorite, AuditLog
+from .models import Car, CarImage, CarUnavailableDate, Rental, Payment, Refund, Feedback, VerificationCode, User, Complaint, Chat, ChatMessage, Favorite, AuditLog
 from .pagination import CarPagination, RentalPagination, FeedbackPagination, ChatPagination, ComplaintPagination, AuditLogPagination, OperationPagination
 from .permissions import IsOwnerOrAdmin, IsOwnerOrReadOnly, IsRentalParticipant
 from .serializers import (
     RegisterSerializer, CustomLoginSerializer, LogoutSerializer,
     UserSerializer, CarListSerializer, CarDetailSerializer,
-    CarImageSerializer, CarImageBulkUploadSerializer,
-    CarUnavailableDateSerializer, RentalListSerializer, RentalDetailSerializer,
+    CarImageSerializer, CarImageBulkUploadSerializer, MAX_CAR_IMAGES,
+    CarUnavailableDateSerializer, RentalListSerializer, RentalDetailSerializer, PaymentSerializer,
     FeedbackSerializer, FavoriteSerializer, ChatSerializer, ChatMessageSerializer,
     ComplaintSerializer,     VerificationCodeSerializer, VerificationConfirmSerializer,
     PasswordResetRequestSerializer, PasswordResetConfirmSerializer, PasswordChangeSerializer,
     AdminUserSerializer, AdminComplaintSerializer, AuditLogSerializer,
 )
-from .services import send_sms, send_email, log_action
+from .services import log_action, send_email_in_background, send_sms_in_background
+from .payments import (
+    payments_enabled, create_yookassa_payment, apply_remote_payment_data,
+    sync_payment_from_yookassa, sync_refund_from_yookassa, request_rental_refund,
+    sync_or_cancel_payment_for_rental,
+    YooKassaError, PaymentsNotConfiguredError, PaymentPayloadError,
+)
 
 
 # Вспомогательная функция: сколько дней сдавалась каждая машина (без учёта цены).
@@ -40,7 +47,7 @@ from .services import send_sms, send_email, log_action
 # отсортированный от самой сдаваемой машины к менее сдаваемой.
 def _rental_days_by_car(queryset):
     days_per_car = {}
-    for rental in queryset.exclude(status='canceled'):
+    for rental in queryset.select_related('car').exclude(status='canceled'):
         days = (rental.end_date - rental.start_date).days + 1
         entry = days_per_car.setdefault(rental.car_id, {
             'id': rental.car_id,
@@ -52,6 +59,85 @@ def _rental_days_by_car(queryset):
         entry['rental_days'] += days
         entry['rental_count'] += 1
     return sorted(days_per_car.values(), key=lambda x: x['rental_days'], reverse=True)
+
+
+# Объединённый журнал операций (аренды + отзывы + жалобы) одним ORM-запросом.
+# Сортировка и пагинация происходят в БД, без выгрузки всех объектов в Python.
+def _build_operations_queryset(rentals, feedbacks, complaints,
+                               include_amount=False, include_rating=False,
+                               include_username=False):
+    rental_extra = {}
+    feedback_extra = {}
+    complaint_extra = {}
+
+    if include_username:
+        rental_extra['op_username'] = F('renter__username')
+        feedback_extra['op_username'] = F('author__username')
+        complaint_extra['op_username'] = F('author__username')
+
+    if include_amount:
+        rental_extra['op_amount'] = F('total_price')
+        empty_amount = Value(None, output_field=DecimalField(max_digits=10, decimal_places=2))
+        feedback_extra['op_amount'] = empty_amount
+        complaint_extra['op_amount'] = empty_amount
+
+    if include_rating:
+        empty_rating = Value(None, output_field=IntegerField())
+        rental_extra['op_rating'] = empty_rating
+        feedback_extra['op_rating'] = F('rating')
+        complaint_extra['op_rating'] = empty_rating
+
+    rentals_qs = rentals.annotate(
+        op_type=Value('rental', output_field=CharField()),
+        op_status=F('status'),
+        op_description=Concat(
+            'car__brand', Value(' '), 'car__model_name', output_field=CharField()
+        ),
+        op_date=F('created_date'),
+        **rental_extra,
+    ).values('id', 'op_type', 'op_status', 'op_description', 'op_date', *rental_extra).order_by()
+
+    feedbacks_qs = feedbacks.annotate(
+        op_type=Value('feedback', output_field=CharField()),
+        op_status=Value('completed', output_field=CharField()),
+        op_description=F('comment'),
+        op_date=F('created_date'),
+        **feedback_extra,
+    ).values('id', 'op_type', 'op_status', 'op_description', 'op_date', *feedback_extra).order_by()
+
+    complaints_qs = complaints.annotate(
+        op_type=Value('complaint', output_field=CharField()),
+        op_status=F('status'),
+        op_description=F('reason'),
+        op_date=F('created_date'),
+        **complaint_extra,
+    ).values('id', 'op_type', 'op_status', 'op_description', 'op_date', *complaint_extra).order_by()
+
+    return rentals_qs.union(feedbacks_qs, complaints_qs, all=True).order_by(
+        '-op_date', '-id', 'op_type'
+    )
+
+
+def _format_operations(rows, include_amount=False, include_rating=False,
+                       include_username=False):
+    operations = []
+    for row in rows:
+        item = {
+            'id': row['id'],
+            'type': row['op_type'],
+            'status': row['op_status'],
+        }
+        if include_amount and row.get('op_amount') is not None:
+            item['amount'] = str(row['op_amount'])
+        if include_rating and row.get('op_rating') is not None:
+            item['rating'] = row['op_rating']
+        if include_username:
+            item['username'] = row.get('op_username')
+        item['description'] = row['op_description']
+        date_value = row['op_date']
+        item['date'] = date_value.isoformat() if hasattr(date_value, 'isoformat') else date_value
+        operations.append(item)
+    return operations
 
 
 # Регистрация нового пользователя
@@ -164,13 +250,15 @@ class CarImageUploadAPIView(generics.CreateAPIView):
         car_id = self.request.data.get('car_id')
         try:
             car = Car.objects.get(id=car_id, owner=self.request.user)
-            # Если у машины нет ни одного фото — первое становится основным
-            if not car.images.exists() and not car.image:
-                serializer.save(car=car, is_main=True)
-            else:
-                serializer.save(car=car)
         except Car.DoesNotExist:
             raise ValidationError({'detail': 'Автомобиль не найден или вы не владелец'})
+        if car.images.count() >= MAX_CAR_IMAGES:
+            raise ValidationError({'detail': f'У автомобиля может быть не больше {MAX_CAR_IMAGES} фото'})
+        # Если у машины нет ни одного фото — первое становится основным
+        if not car.images.exists() and not car.image:
+            serializer.save(car=car, is_main=True)
+        else:
+            serializer.save(car=car)
 
 
 # Массовая загрузка нескольких фото к автомобилю (POST)
@@ -218,9 +306,27 @@ class CarUnavailableDateAPIView(generics.ListCreateAPIView):
         car_id = self.kwargs.get('car_id')
         try:
             car = Car.objects.get(id=car_id, owner=self.request.user)
-            serializer.save(car=car)
         except Car.DoesNotExist:
             raise ValidationError({'detail': 'Автомобиль не найден или вы не владелец'})
+
+        start = serializer.validated_data['start_date']
+        end = serializer.validated_data['end_date']
+        overlapping = CarUnavailableDate.objects.filter(car=car).exclude(
+            end_date__lt=start
+        ).exclude(start_date__gt=end)
+        if overlapping.exists():
+            raise ValidationError({'detail': 'Некоторые из этих дат уже заблокированы'})
+
+        serializer.save(car=car)
+
+
+# Снятие блокировки дат (DELETE — только владелец машины)
+class CarUnavailableDateDeleteAPIView(generics.DestroyAPIView):
+    serializer_class = CarUnavailableDateSerializer
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get_queryset(self):
+        return CarUnavailableDate.objects.filter(car__owner=self.request.user)
 
 
 # Аренда. GET — список аренд (своих или по своим машинам), POST — создать запрос
@@ -324,6 +430,14 @@ class RentalStartAPIView(generics.GenericAPIView):
         if rental.status != 'confirmed':
             return Response({'detail': 'Можно начать только подтверждённую аренду'}, status=status.HTTP_400_BAD_REQUEST)
 
+        # Если оплата ЮKassa настроена, начать аренду можно только после успешного платежа.
+        # В режиме без ключей (разработка/тесты) поведение старое — без требования оплаты.
+        if payments_enabled() and not rental.is_paid:
+            return Response(
+                {'detail': 'Аренда не оплачена. Оплатите аренду и повторите попытку.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
         rental.status = 'active'
         rental.save()
         serializer = RentalDetailSerializer(rental)
@@ -351,6 +465,336 @@ class RentalCompleteAPIView(generics.GenericAPIView):
         rental.save()
         serializer = RentalDetailSerializer(rental)
         return Response(serializer.data, status=status.HTTP_200_OK)
+
+
+# Отмена аренды участником (POST /rental/<id>/cancel/)
+# pending/confirmed → canceled. Если аренда уже оплачена, сервер автоматически
+# оформляет возврат денег через ЮKassa; если платёж ещё не завершён — отменяет
+# его без возврата. Повторный вызов для отменённой оплаченной аренды с
+# неудачным возвратом (failed/canceled) повторяет возврат.
+class RentalCancelAPIView(generics.GenericAPIView):
+    queryset = Rental.objects.all()
+    serializer_class = RentalDetailSerializer
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request, pk):
+        try:
+            # Блокируем аренду (ATOMIC_REQUESTS): два одновременных нажатия
+            # «Отменить» не создадут два возврата.
+            rental = Rental.objects.select_for_update().select_related('car').get(pk=pk)
+        except Rental.DoesNotExist:
+            return Response({'detail': 'Аренда не найдена'}, status=status.HTTP_404_NOT_FOUND)
+
+        if request.user.id not in (rental.renter_id, rental.car.owner_id):
+            return Response(
+                {'detail': 'Только участник аренды может отменить её'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        if rental.status not in ('pending', 'confirmed', 'canceled'):
+            return Response(
+                {'detail': 'Можно отменить только заявку или подтверждённую аренду'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        paid_payment = rental.paid_payment
+
+        if rental.status == 'canceled':
+            if not paid_payment:
+                return Response({'detail': 'Аренда уже отменена'}, status=status.HTTP_400_BAD_REQUEST)
+            latest_refund = rental.latest_refund
+            if latest_refund and latest_refund.status in ('pending', 'succeeded'):
+                return Response(
+                    {'detail': 'Возврат уже оформлен или находится в обработке'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+        elif not paid_payment:
+            # Аренда ещё не оплачена: проверяем, не успел ли пользователь
+            # оплатить её по старой ссылке, и отменяем незавершённый платёж.
+            try:
+                paid_payment = sync_or_cancel_payment_for_rental(rental)
+            except PaymentsNotConfiguredError as exc:
+                return Response({'detail': str(exc)}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
+            except (PaymentPayloadError, YooKassaError) as exc:
+                return Response(
+                    {'detail': f'Не удалось отменить платёж: {exc}'},
+                    status=status.HTTP_502_BAD_GATEWAY,
+                )
+
+            if not paid_payment:
+                rental.status = 'canceled'
+                rental.save(update_fields=['status'])
+                log_action(request.user, 'rental.canceled', rental, {'rental_id': rental.id})
+                return Response(
+                    RentalDetailSerializer(rental, context=self.get_serializer_context()).data,
+                    status=status.HTTP_200_OK,
+                )
+
+        # Есть успешный платёж — оформляем (или повторяем) возврат денег
+        if not payments_enabled():
+            return Response(
+                {
+                    'detail': (
+                        'Онлайн-оплата не настроена: заполните '
+                        'YOOKASSA_SHOP_ID и YOOKASSA_SECRET_KEY'
+                    )
+                },
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+
+        try:
+            refund = request_rental_refund(rental)
+        except PaymentsNotConfiguredError as exc:
+            return Response({'detail': str(exc)}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
+        except (PaymentPayloadError, YooKassaError) as exc:
+            return Response(
+                {'detail': f'Не удалось оформить возврат: {exc}'},
+                status=status.HTTP_502_BAD_GATEWAY,
+            )
+
+        if refund.status not in ('pending', 'succeeded'):
+            reason = refund.error_message or refund.status
+            return Response(
+                {'detail': f'Не удалось оформить возврат: {reason}'},
+                status=status.HTTP_502_BAD_GATEWAY,
+            )
+
+        if rental.status != 'canceled':
+            rental.status = 'canceled'
+            rental.save(update_fields=['status'])
+            log_action(
+                request.user,
+                'rental.canceled',
+                rental,
+                {
+                    'rental_id': rental.id,
+                    'refund_status': refund.status,
+                    'amount': str(refund.amount),
+                },
+            )
+
+        return Response(
+            RentalDetailSerializer(rental, context=self.get_serializer_context()).data,
+            status=status.HTTP_200_OK,
+        )
+
+
+# Создание платежа ЮKassa для подтверждённой аренды (POST /rental/<id>/pay/)
+# Доступно только арендатору. Если уже есть успешный платёж — возвращает его.
+# Если есть незавершённый pending с готовой ссылкой — возвращает ту же ссылку,
+# чтобы не создавать дубли. Иначе создаёт новый Payment и запрос в ЮKassa.
+class RentalPayAPIView(generics.GenericAPIView):
+    queryset = Rental.objects.all()
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request, pk):
+        try:
+            # Блокируем строку аренды на время транзакции (ATOMIC_REQUESTS):
+            # два одновременных нажатия «Оплатить» не создадут два платежа.
+            rental = Rental.objects.select_for_update().select_related('car').get(pk=pk)
+        except Rental.DoesNotExist:
+            return Response({'detail': 'Аренда не найдена'}, status=status.HTTP_404_NOT_FOUND)
+
+        if rental.renter_id != request.user.id:
+            return Response(
+                {'detail': 'Только арендатор может оплатить аренду'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        if rental.status != 'confirmed':
+            return Response(
+                {'detail': 'Оплатить можно только подтверждённую аренду'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if not payments_enabled():
+            return Response(
+                {'detail': 'Онлайн-оплата не настроена: заполните YOOKASSA_SHOP_ID и YOOKASSA_SECRET_KEY'},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+
+        # Уже оплачено — повторно деньги не списываем
+        if rental.is_paid:
+            return Response(PaymentSerializer(rental.latest_payment).data, status=status.HTTP_200_OK)
+
+        # Незавершённый платёж с готовой ссылкой переиспользуем
+        latest = rental.latest_payment
+        if (
+            latest
+            and latest.status == 'pending'
+            and latest.confirmation_url
+            and latest.amount == rental.total_price
+        ):
+            return Response(PaymentSerializer(latest).data, status=status.HTTP_200_OK)
+
+        payment = Payment.objects.create(
+            rental=rental,
+            amount=rental.total_price,
+            currency='RUB',
+        )
+
+        try:
+            data = create_yookassa_payment(payment)
+            apply_remote_payment_data(payment, data)
+            if not payment.confirmation_url:
+                raise PaymentPayloadError('ЮKassa не вернула ссылку на оплату')
+        except (YooKassaError, PaymentPayloadError) as exc:
+            # Локально помечаем платёж как failed, чтобы можно было создать новый
+            payment.status = 'failed'
+            payment.error_message = str(exc)
+            payment.save(update_fields=['status', 'error_message', 'updated_date'])
+            log_action(
+                request.user,
+                'payment.failed',
+                payment,
+                {'rental_id': rental.id, 'error': str(exc)},
+            )
+            return Response(
+                {'detail': f'Не удалось создать платёж: {exc}'},
+                status=status.HTTP_502_BAD_GATEWAY,
+            )
+
+        log_action(
+            request.user,
+            'payment.created',
+            payment,
+            {'rental_id': rental.id, 'yookassa_payment_id': payment.yookassa_payment_id},
+        )
+        return Response(PaymentSerializer(payment).data, status=status.HTTP_201_CREATED)
+
+
+# Ручная синхронизация статуса последнего платежа/возврата с ЮKassa
+# (POST /rental/<id>/payment/sync/). Нужна, когда webhook недоступен
+# (локальная разработка) или пользователь вернулся со страницы оплаты
+# и хочет сразу увидеть результат. Доступна участникам аренды.
+class RentalPaymentSyncAPIView(generics.GenericAPIView):
+    queryset = Rental.objects.all()
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request, pk):
+        try:
+            rental = Rental.objects.select_related('car').get(pk=pk)
+        except Rental.DoesNotExist:
+            return Response({'detail': 'Аренда не найдена'}, status=status.HTTP_404_NOT_FOUND)
+
+        if request.user.id not in (rental.renter_id, rental.car.owner_id):
+            return Response(
+                {'detail': 'Только участник аренды может проверять оплату'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        payment = rental.latest_payment
+        if not payment:
+            return Response({'detail': 'Платёж ещё не создан'}, status=status.HTTP_404_NOT_FOUND)
+
+        if payment.status != 'succeeded':
+            if not payment.yookassa_payment_id:
+                return Response(
+                    {'detail': 'Платёж не был создан в ЮKassa'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            if not payments_enabled():
+                return Response(
+                    {'detail': 'Онлайн-оплата не настроена'},
+                    status=status.HTTP_503_SERVICE_UNAVAILABLE,
+                )
+
+            try:
+                sync_payment_from_yookassa(payment)
+            except PaymentPayloadError as exc:
+                return Response(
+                    {'detail': f'Некорректные данные платежа: {exc}'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            except YooKassaError as exc:
+                return Response({'detail': str(exc)}, status=status.HTTP_502_BAD_GATEWAY)
+
+            payment.refresh_from_db()
+
+        # Если по успешному платежу уже идёт возврат — обновляем и его
+        if payment.status == 'succeeded':
+            refund = rental.latest_refund
+            if refund and refund.status == 'pending' and refund.yookassa_refund_id:
+                if not payments_enabled():
+                    return Response(
+                        {'detail': 'Онлайн-оплата не настроена'},
+                        status=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    )
+                try:
+                    sync_refund_from_yookassa(refund)
+                except PaymentPayloadError as exc:
+                    return Response(
+                        {'detail': f'Некорректные данные возврата: {exc}'},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                except YooKassaError as exc:
+                    return Response({'detail': str(exc)}, status=status.HTTP_502_BAD_GATEWAY)
+
+        return Response(PaymentSerializer(payment).data, status=status.HTTP_200_OK)
+
+
+# Webhook ЮKassa (POST /payments/yookassa/webhook/)
+# Без JWT и throttle: ЮKassa отправляет уведомления без токена пользователя.
+# Тело запроса НЕ является доверенным: по id платежа или возврата сервер сам
+# запрашивает актуальный объект через API ЮKassa и сверяет сумму/валюту/статус.
+class YooKassaWebhookAPIView(generics.GenericAPIView):
+    queryset = Payment.objects.all()
+    authentication_classes = []
+    permission_classes = [permissions.AllowAny]
+    throttle_classes = []
+
+    def post(self, request):
+        if not payments_enabled():
+            return Response({'detail': 'Онлайн-оплата не настроена'}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
+
+        data = request.data if isinstance(request.data, dict) else {}
+        event = data.get('event')
+        obj = data.get('object')
+        object_id = obj.get('id') if isinstance(obj, dict) else None
+
+        if not isinstance(event, str) or not object_id:
+            return Response({'detail': 'Некорректное уведомление'}, status=status.HTTP_400_BAD_REQUEST)
+
+        if event.startswith('payment.'):
+            payment = Payment.objects.filter(yookassa_payment_id=str(object_id)).first()
+            if not payment:
+                return Response({'detail': 'Платёж не найден'}, status=status.HTTP_404_NOT_FOUND)
+
+            try:
+                sync_payment_from_yookassa(payment)
+            except PaymentPayloadError as exc:
+                return Response({'detail': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+            except YooKassaError as exc:
+                # 502/503 заставят ЮKassa повторить уведомление позже
+                return Response({'detail': str(exc)}, status=status.HTTP_502_BAD_GATEWAY)
+
+            return Response({'status': 'ok'}, status=status.HTTP_200_OK)
+
+        if event.startswith('refund.'):
+            refund = Refund.objects.filter(yookassa_refund_id=str(object_id)).first()
+            if not refund:
+                return Response({'detail': 'Возврат не найден'}, status=status.HTTP_404_NOT_FOUND)
+
+            try:
+                sync_refund_from_yookassa(refund)
+            except PaymentPayloadError as exc:
+                return Response({'detail': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+            except YooKassaError as exc:
+                return Response({'detail': str(exc)}, status=status.HTTP_502_BAD_GATEWAY)
+
+            # Возврат оформляется только при отмене аренды; на всякий случай
+            # гарантируем, что аренда не останется подтверждённой после возврата.
+            if refund.status in ('pending', 'succeeded'):
+                rental = refund.payment.rental
+                if rental.status in ('pending', 'confirmed'):
+                    rental.status = 'canceled'
+                    rental.save(update_fields=['status'])
+                    log_action(None, 'rental.canceled', rental, {'rental_id': rental.id})
+
+            return Response({'status': 'ok'}, status=status.HTTP_200_OK)
+
+        return Response({'detail': 'Некорректное уведомление'}, status=status.HTTP_400_BAD_REQUEST)
 
 
 # Отзывы. ViewSet — сразу GET, POST, PUT, PATCH, DELETE
@@ -478,8 +922,7 @@ class OwnerStatsAPIView(generics.GenericAPIView):
             rental_count=Count('rentals')
         ).order_by('-rental_count').first()
 
-        today = datetime.today()
-        first_day = today.replace(day=1)
+        first_day = timezone.now().replace(day=1, hour=0, minute=0, second=0, microsecond=0)
         monthly_revenue = completed_rentals.filter(
             created_date__gte=first_day
         ).aggregate(Sum('total_price'))['total_price__sum'] or 0
@@ -508,44 +951,17 @@ class UserOperationsAPIView(generics.ListAPIView):
 
     def get(self, request, *args, **kwargs):
         user = request.user
-        operations = []
-
-        # Аренды, где пользователь — арендатор или владелец машины
-        for rental in Rental.objects.filter(Q(renter=user) | Q(car__owner=user)):
-            operations.append({
-                'id': rental.id,
-                'type': 'rental',
-                'status': rental.status,
-                'amount': str(rental.total_price),
-                'description': f'{rental.car.brand} {rental.car.model_name}',
-                'date': rental.created_date.isoformat(),
-            })
-
-        # Отзывы, написанные пользователем
-        for feedback in Feedback.objects.filter(author=user):
-            operations.append({
-                'id': feedback.id,
-                'type': 'feedback',
-                'status': 'completed',
-                'rating': feedback.rating,
-                'description': feedback.comment,
-                'date': feedback.created_date.isoformat(),
-            })
-
-        # Жалобы, поданные пользователем
-        for complaint in Complaint.objects.filter(author=user):
-            operations.append({
-                'id': complaint.id,
-                'type': 'complaint',
-                'status': complaint.status,
-                'description': complaint.reason,
-                'date': complaint.created_date.isoformat(),
-            })
-
-        # Сортируем от новых к старым и отдаём постранично
-        operations.sort(key=lambda x: x['date'], reverse=True)
-        page = self.paginate_queryset(operations)
-        return self.get_paginated_response(page)
+        queryset = _build_operations_queryset(
+            Rental.objects.filter(Q(renter=user) | Q(car__owner=user)),
+            Feedback.objects.filter(author=user),
+            Complaint.objects.filter(author=user),
+            include_amount=True,
+            include_rating=True,
+        )
+        page = self.paginate_queryset(queryset) or []
+        return self.get_paginated_response(
+            _format_operations(page, include_amount=True, include_rating=True)
+        )
 
 
 # Аналитика для личного кабинета пользователя (GET)
@@ -738,41 +1154,16 @@ class AdminOperationsAPIView(generics.ListAPIView):
     pagination_class = OperationPagination
 
     def get(self, request, *args, **kwargs):
-        operations = []
-
-        for rental in Rental.objects.all():
-            operations.append({
-                'id': rental.id,
-                'type': 'rental',
-                'status': rental.status,
-                'username': rental.renter.username,
-                'description': f'{rental.car.brand} {rental.car.model_name}',
-                'date': rental.created_date.isoformat(),
-            })
-
-        for feedback in Feedback.objects.all():
-            operations.append({
-                'id': feedback.id,
-                'type': 'feedback',
-                'status': 'completed',
-                'username': feedback.author.username,
-                'description': feedback.comment,
-                'date': feedback.created_date.isoformat(),
-            })
-
-        for complaint in Complaint.objects.all():
-            operations.append({
-                'id': complaint.id,
-                'type': 'complaint',
-                'status': complaint.status,
-                'username': complaint.author.username,
-                'description': complaint.reason,
-                'date': complaint.created_date.isoformat(),
-            })
-
-        operations.sort(key=lambda x: x['date'], reverse=True)
-        page = self.paginate_queryset(operations)
-        return self.get_paginated_response(page)
+        queryset = _build_operations_queryset(
+            Rental.objects.all(),
+            Feedback.objects.all(),
+            Complaint.objects.all(),
+            include_username=True,
+        )
+        page = self.paginate_queryset(queryset) or []
+        return self.get_paginated_response(
+            _format_operations(page, include_username=True)
+        )
 
 
 # Избранное (GET — список, POST — добавить)
@@ -833,6 +1224,8 @@ class ChatDetailAPIView(generics.RetrieveAPIView):
 class ChatMessageCreateAPIView(generics.CreateAPIView):
     serializer_class = ChatMessageSerializer
     permission_classes = [permissions.IsAuthenticated]
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = 'chat_message'
 
     def perform_create(self, serializer):
         chat_id = self.request.data.get('chat_id')
@@ -923,6 +1316,37 @@ class ComplaintDetailAPIView(generics.RetrieveUpdateAPIView):
                        details={'label': 'Ответ администратора', 'response': complaint.admin_response})
 
 
+# Сколько раз подряд можно ввести неверный код, прежде чем он перестанет действовать
+MAX_CODE_ATTEMPTS = 5
+
+
+# Общая проверка кода подтверждения (верификация email/телефона и сброс пароля).
+# Возвращает (объект кода, None) при успехе либо (None, текст ошибки).
+# Учитывает только последний активный код пользователя и считает неудачные попытки.
+def _verify_code(user, code, verification_type):
+    verification = VerificationCode.objects.filter(
+        user=user,
+        verification_type=verification_type,
+        is_used=False,
+        expires_at__gte=timezone.now()
+    ).order_by('-created_date').first()
+
+    if not verification:
+        return None, 'Неверный или истекший код'
+
+    if verification.attempts >= MAX_CODE_ATTEMPTS:
+        return None, 'Слишком много попыток. Запросите новый код'
+
+    if verification.code != code:
+        verification.attempts += 1
+        verification.save(update_fields=['attempts'])
+        if verification.attempts >= MAX_CODE_ATTEMPTS:
+            return None, 'Слишком много попыток. Запросите новый код'
+        return None, 'Неверный или истекший код'
+
+    return verification, None
+
+
 # Отправка кода верификации на email/телефон (POST)
 class SendVerificationCodeAPIView(generics.GenericAPIView):
     serializer_class = VerificationCodeSerializer
@@ -933,6 +1357,13 @@ class SendVerificationCodeAPIView(generics.GenericAPIView):
         serializer.is_valid(raise_exception=True)
 
         verification_type = serializer.validated_data['verification_type']
+
+        # Старые неиспользованные коды этого типа больше не действуют
+        VerificationCode.objects.filter(
+            user=request.user,
+            verification_type=verification_type,
+            is_used=False
+        ).update(is_used=True)
 
         code = str(random.randint(100000, 999999))
         expires_at = timezone.now() + timedelta(minutes=10)
@@ -945,13 +1376,13 @@ class SendVerificationCodeAPIView(generics.GenericAPIView):
         )
 
         if verification_type == 'email':
-            send_email(
+            send_email_in_background(
                 subject='Код подтверждения',
                 message=f'Ваш код подтверждения: {code}',
                 recipient_list=[request.user.email],
             )
         else:
-            send_sms(request.user.phone_number, f'Ваш код подтверждения: {code}')
+            send_sms_in_background(request.user.phone_number, f'Ваш код подтверждения: {code}')
 
         return Response({
             'message': f'Код верификации отправлен на {verification_type}'
@@ -970,36 +1401,26 @@ class ConfirmVerificationCodeAPIView(generics.GenericAPIView):
         verification_type = serializer.validated_data['verification_type']
         code = serializer.validated_data['code']
 
-        try:
-            verification = VerificationCode.objects.get(
-                user=request.user,
-                code=code,
-                verification_type=verification_type,
-                is_used=False,
-                expires_at__gte=timezone.now()
-            )
+        verification, error = _verify_code(request.user, code, verification_type)
+        if error:
+            return Response({'detail': error}, status=status.HTTP_400_BAD_REQUEST)
 
-            verification.is_used = True
-            verification.save()
+        verification.is_used = True
+        verification.save(update_fields=['is_used'])
 
-            if verification_type == 'email':
-                request.user.email_verified = True
-            else:
-                request.user.phone_verified = True
+        if verification_type == 'email':
+            request.user.email_verified = True
+        else:
+            request.user.phone_verified = True
+        request.user.save(update_fields=['email_verified', 'phone_verified'])
 
-            request.user.save()
-
-            return Response({
-                'message': f'{verification_type} успешно верифицирован'
-            }, status=status.HTTP_200_OK)
-
-        except VerificationCode.DoesNotExist:
-            return Response({
-                'detail': 'Неверный или истекший код'
-            }, status=status.HTTP_400_BAD_REQUEST)
+        return Response({
+            'message': f'{verification_type} успешно верифицирован'
+        }, status=status.HTTP_200_OK)
 
 
-# Запрос сброса пароля (POST — отправляет код на email)
+# Запрос сброса пароля (POST — отправляет код на email).
+# Ответ всегда одинаковый, чтобы нельзя было узнать, зарегистрирован ли email.
 class PasswordResetRequestAPIView(generics.GenericAPIView):
     serializer_class = PasswordResetRequestSerializer
     permission_classes = [permissions.AllowAny]
@@ -1009,27 +1430,35 @@ class PasswordResetRequestAPIView(generics.GenericAPIView):
         serializer.is_valid(raise_exception=True)
 
         email = serializer.validated_data['email']
-        user = User.objects.get(email=email)
+        user = User.objects.filter(email__iexact=email).first()
 
-        code = str(random.randint(100000, 999999))
-        expires_at = timezone.now() + timedelta(minutes=10)
+        if user:
+            # Старые коды сброса больше не действуют
+            VerificationCode.objects.filter(
+                user=user,
+                verification_type='password_reset',
+                is_used=False
+            ).update(is_used=True)
 
-        VerificationCode.objects.create(
-            user=user,
-            code=code,
-            verification_type='password_reset',
-            expires_at=expires_at
-        )
+            code = str(random.randint(100000, 999999))
+            expires_at = timezone.now() + timedelta(minutes=10)
 
-        send_email(
-            subject='Сброс пароля',
-            message=f'Ваш код для сброса пароля: {code}',
-            recipient_list=[email],
-        )
-        send_sms(user.phone_number, f'Код сброса пароля: {code}')
+            VerificationCode.objects.create(
+                user=user,
+                code=code,
+                verification_type='password_reset',
+                expires_at=expires_at
+            )
+
+            send_email_in_background(
+                subject='Сброс пароля',
+                message=f'Ваш код для сброса пароля: {code}',
+                recipient_list=[user.email],
+            )
+            send_sms_in_background(user.phone_number, f'Код сброса пароля: {code}')
 
         return Response({
-            'message': 'Код сброса отправлен на вашу почту'
+            'message': 'Если пользователь с таким email существует, код отправлен на почту'
         }, status=status.HTTP_200_OK)
 
 
@@ -1046,31 +1475,23 @@ class PasswordResetConfirmAPIView(generics.GenericAPIView):
         code = serializer.validated_data['code']
         new_password = serializer.validated_data['new_password']
 
-        try:
-            user = User.objects.get(email=email)
+        user = User.objects.filter(email__iexact=email).first()
+        if not user:
+            return Response({'detail': 'Неверный или истекший код'}, status=status.HTTP_400_BAD_REQUEST)
 
-            verification = VerificationCode.objects.get(
-                user=user,
-                code=code,
-                verification_type='password_reset',
-                is_used=False,
-                expires_at__gte=timezone.now()
-            )
+        verification, error = _verify_code(user, code, 'password_reset')
+        if error:
+            return Response({'detail': error}, status=status.HTTP_400_BAD_REQUEST)
 
-            verification.is_used = True
-            verification.save()
+        verification.is_used = True
+        verification.save(update_fields=['is_used'])
 
-            user.set_password(new_password)
-            user.save()
+        user.set_password(new_password)
+        user.save()
 
-            return Response({
-                'message': 'Пароль успешно изменён'
-            }, status=status.HTTP_200_OK)
-
-        except (User.DoesNotExist, VerificationCode.DoesNotExist):
-            return Response({
-                'detail': 'Неверный или истекший код'
-            }, status=status.HTTP_400_BAD_REQUEST)
+        return Response({
+            'message': 'Пароль успешно изменён'
+        }, status=status.HTTP_200_OK)
 
 
 # Смена пароля авторизованного пользователя (POST — старый + новый пароль)

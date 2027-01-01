@@ -32,16 +32,40 @@ def run_in_background(func, *args, **kwargs):
     threading.Thread(target=func, args=args, kwargs=kwargs, daemon=True).start()
 
 
+# Если настроен брокер Celery — ставим задачу в очередь, иначе запускаем поток.
+# При ошибке брокера не теряем уведомление и откатываемся на фоновый поток.
+def dispatch_email(subject, message, recipient_list):
+    if getattr(settings, 'CELERY_BROKER_URL', ''):
+        try:
+            from .tasks import send_email_task
+            send_email_task.delay(subject, message, recipient_list)
+            return
+        except Exception as e:
+            logger.warning(f'[CELERY] Не удалось поставить email в очередь: {e}')
+    run_in_background(send_email, subject, message, recipient_list)
+
+
+def dispatch_sms(phone_number, message):
+    if getattr(settings, 'CELERY_BROKER_URL', ''):
+        try:
+            from .tasks import send_sms_task
+            send_sms_task.delay(phone_number, message)
+            return
+        except Exception as e:
+            logger.warning(f'[CELERY] Не удалось поставить SMS в очередь: {e}')
+    run_in_background(send_sms, phone_number, message)
+
+
 # Уведомления отправляем только после успешного коммита транзакции и в фоне.
 def send_email_in_background(subject, message, recipient_list):
     transaction.on_commit(
-        lambda: run_in_background(send_email, subject, message, recipient_list)
+        lambda: dispatch_email(subject, message, recipient_list)
     )
 
 
 def send_sms_in_background(phone_number, message):
     transaction.on_commit(
-        lambda: run_in_background(send_sms, phone_number, message)
+        lambda: dispatch_sms(phone_number, message)
     )
 
 

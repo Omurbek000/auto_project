@@ -5,7 +5,7 @@ from django.contrib import admin
 
 # Явные импорты вместо `from .models import *`
 # (wildcard-импорт тащит всё подряд и мешает понимать, что реально используется)
-from .models import User, Car, CarImage, CarUnavailableDate, Rental, Feedback, Favorite, Chat, ChatMessage, Complaint, VerificationCode, AuditLog
+from .models import User, Car, CarImage, CarUnavailableDate, Rental, Payment, Refund, Feedback, Favorite, Chat, ChatMessage, Complaint, VerificationCode, AuditLog
 
 
 @admin.register(User)
@@ -42,6 +42,48 @@ class RentalAdmin(admin.ModelAdmin):
     list_display = ('car', 'renter', 'start_date', 'end_date', 'total_price', 'status')
     list_filter = ('status', 'start_date', 'end_date')
     search_fields = ('car__brand', 'car__model_name', 'renter__username')
+
+
+@admin.register(Payment)
+class PaymentAdmin(admin.ModelAdmin):
+    # Платежи создаются и обновляются только через API и webhook — в админке просмотр
+    list_display = ('id', 'rental', 'status', 'amount', 'currency', 'yookassa_payment_id', 'paid_at', 'created_date')
+    list_filter = ('status', 'currency', 'created_date')
+    search_fields = ('yookassa_payment_id', 'rental__renter__username', 'rental__car__brand', 'rental__car__model_name')
+    readonly_fields = (
+        'rental', 'yookassa_payment_id', 'idempotence_key', 'amount', 'currency',
+        'status', 'confirmation_url', 'error_message', 'paid_at', 'created_date', 'updated_date',
+    )
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+
+@admin.register(Refund)
+class RefundAdmin(admin.ModelAdmin):
+    # Возвраты создаются и обновляются только через API и webhook — только просмотр
+    list_display = ('id', 'payment', 'status', 'amount', 'currency', 'yookassa_refund_id', 'refunded_at', 'created_date')
+    list_filter = ('status', 'currency', 'created_date')
+    search_fields = ('yookassa_refund_id', 'payment__rental__renter__username', 'payment__rental__car__brand')
+    readonly_fields = (
+        'payment', 'yookassa_refund_id', 'idempotence_key', 'amount', 'currency',
+        'status', 'error_message', 'refunded_at', 'created_date', 'updated_date',
+    )
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
 
 
 @admin.register(Feedback)
@@ -81,7 +123,7 @@ class ComplaintAdmin(admin.ModelAdmin):
 
 @admin.register(VerificationCode)
 class VerificationCodeAdmin(admin.ModelAdmin):
-    list_display = ('user', 'verification_type', 'code', 'is_used', 'expires_at', 'created_date')
+    list_display = ('user', 'verification_type', 'code', 'is_used', 'attempts', 'expires_at', 'created_date')
     list_filter = ('verification_type', 'is_used', 'created_date')
     search_fields = ('user__username', 'code')
 

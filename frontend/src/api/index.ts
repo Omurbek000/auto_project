@@ -18,6 +18,7 @@ import type {
   Operation,
   OwnerStats,
   Paginated,
+  Payment,
   Rental,
   RentalCreate,
   User,
@@ -97,6 +98,12 @@ export const rentalApi = {
   reject: (id: number) => client.post(`/rental/${id}/reject/`),
   start: (id: number) => client.post<Rental>(`/rental/${id}/start/`),
   complete: (id: number) => client.post<Rental>(`/rental/${id}/complete/`),
+  // Отменить аренду; для оплаченной — автоматически оформит возврат в ЮKassa
+  cancel: (id: number) => client.post<Rental>(`/rental/${id}/cancel/`),
+  // Оплата ЮKassa: создать платёж (или получить уже созданную ссылку)
+  pay: (id: number) => client.post<Payment>(`/rental/${id}/pay/`),
+  // Проверить статус платежа в ЮKassa вручную (кнопка «Проверить оплату»)
+  syncPayment: (id: number) => client.post<Payment>(`/rental/${id}/payment/sync/`),
 }
 
 // ===== Отзывы =====

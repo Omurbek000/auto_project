@@ -3,9 +3,46 @@
 
 from rest_framework import serializers
 from rest_framework_simplejwt.tokens import RefreshToken
+from django.contrib.auth.password_validation import validate_password
+from django.core.exceptions import ValidationError as DjangoValidationError
 from datetime import date
 
-from .models import User, Car, CarImage, CarUnavailableDate, Rental, Feedback, Favorite, Chat, ChatMessage, Complaint, VerificationCode, AuditLog
+from .models import User, Car, CarImage, CarUnavailableDate, Rental, Payment, Feedback, Favorite, Chat, ChatMessage, Complaint, VerificationCode, AuditLog, PAYMENT_ACTIVE_STATUSES
+from .payments import payments_enabled
+
+# Ограничения на загружаемые фото автомобиля
+MAX_IMAGE_SIZE = 5 * 1024 * 1024  # 5 МБ на файл
+MAX_CAR_IMAGES = 10               # Не больше 10 фото на машину
+
+
+# Проверка пароля штатными валидаторами Django (AUTH_PASSWORD_VALIDATORS).
+# Возвращает ошибку в формате DRF для конкретного поля.
+def check_password_strength(password, user=None, field='password'):
+    try:
+        validate_password(password, user=user)
+    except DjangoValidationError as exc:
+        raise serializers.ValidationError({field: list(exc.messages)})
+
+
+# Общая проверка файла изображения (размер и тип)
+def validate_image_file(file):
+    if file.size > MAX_IMAGE_SIZE:
+        raise serializers.ValidationError('Размер фото не должен превышать 5 МБ')
+    content_type = getattr(file, 'content_type', '')
+    if content_type and not content_type.startswith('image/'):
+        raise serializers.ValidationError('Можно загружать только изображения')
+
+
+def normalize_unique_email(value, instance_id=None):
+    value = (value or '').strip().lower()
+    if not value:
+        return value
+    queryset = User.objects.filter(email__iexact=value)
+    if instance_id:
+        queryset = queryset.exclude(pk=instance_id)
+    if queryset.exists():
+        raise serializers.ValidationError('Пользователь с таким email уже существует')
+    return value
 
 
 # Сериализатор регистрации нового пользователя
@@ -18,10 +55,14 @@ class RegisterSerializer(serializers.ModelSerializer):
         extra_kwargs = {'password': {'write_only': True}}  # Пароль только на вход, никогда не возвращается
 
     def validate_email(self, value):
-        # Проверка: email не должен быть занят
-        if User.objects.filter(email=value).exists():
-            raise serializers.ValidationError('Пользователь с таким email уже существует')
-        return value
+        # Проверка: email не должен быть занят (без учёта регистра)
+        return normalize_unique_email(value)
+
+    def validate(self, data):
+        # Пароль проверяем теми же валидаторами, что и Django (длина, словарь, цифры)
+        user = User(username=data.get('username', ''), email=data.get('email', ''))
+        check_password_strength(data.get('password', ''), user=user)
+        return data
 
     def create(self, validated_data):
         # Создание пользователя с правильным хэшированием пароля
@@ -112,6 +153,9 @@ class UserSerializer(serializers.ModelSerializer):
         # Флаги подтверждения меняет только система (коды, админ) — не сам пользователь
         read_only_fields = ['email_verified', 'phone_verified', 'is_verified', 'created_date']
 
+    def validate_email(self, value):
+        return normalize_unique_email(value, self.instance.pk if self.instance else None)
+
 
 # Сериализатор для массовой загрузки фото
 class CarImageBulkUploadSerializer(serializers.Serializer):
@@ -123,11 +167,26 @@ class CarImageBulkUploadSerializer(serializers.Serializer):
             raise serializers.ValidationError('Автомобиль не найден или вы не владелец')
         return value
 
+    def validate(self, attrs):
+        request = self.context['request']
+        car = Car.objects.get(id=attrs['car_id'])
+        files = request.FILES.getlist('images')
+        if not files:
+            raise serializers.ValidationError({'images': 'Не загружено ни одного файла'})
+        if car.images.count() + len(files) > MAX_CAR_IMAGES:
+            raise serializers.ValidationError(
+                {'images': f'У автомобиля может быть не больше {MAX_CAR_IMAGES} фото'}
+            )
+        for f in files:
+            try:
+                validate_image_file(f)
+            except serializers.ValidationError as exc:
+                raise serializers.ValidationError({'images': exc.detail})
+        return attrs
+
     def create(self, validated_data):
         car = Car.objects.get(id=validated_data['car_id'])
         files = self.context['request'].FILES.getlist('images')
-        if not files:
-            raise serializers.ValidationError({'images': 'Не загружено ни одного файла'})
         # Если у машины ещё нет фото — первое загруженное станет основным
         first_is_main = not car.images.exists() and not car.image
         images = []
@@ -142,12 +201,25 @@ class CarImageSerializer(serializers.ModelSerializer):
         model = CarImage
         fields = ['id', 'image', 'is_main', 'created_date']
 
+    def validate_image(self, value):
+        validate_image_file(value)
+        return value
+
 
 # Сериализатор заблокированных дат (владелец вручную блокирует дни)
 class CarUnavailableDateSerializer(serializers.ModelSerializer):
     class Meta:
         model = CarUnavailableDate
         fields = ['id', 'start_date', 'end_date', 'reason', 'created_date']
+
+    def validate(self, data):
+        start = data.get('start_date') or (self.instance.start_date if self.instance else None)
+        end = data.get('end_date') or (self.instance.end_date if self.instance else None)
+        if start and end and end < start:
+            raise serializers.ValidationError(
+                {'end_date': 'Дата окончания не может быть раньше даты начала'}
+            )
+        return data
 
 
 # Сериализатор для списка автомобилей (краткая информация)
@@ -282,6 +354,62 @@ def validate_rental_dates(data, instance=None):
     return data
 
 
+def full_years_since(start, on_date):
+    if not start or not on_date:
+        return None
+    years = on_date.year - start.year - (
+        (on_date.month, on_date.day) < (start.month, start.day)
+    )
+    return max(years, 0)
+
+
+# Проверка, что арендатор допущен к машине: подтверждённая личность,
+# возраст и стаж вождения на дату начала аренды.
+def validate_renter_eligibility(user, car, start_date):
+    if not user.is_verified:
+        raise serializers.ValidationError(
+            {'detail': 'Для бронирования необходимо подтвердить личность'}
+        )
+
+    age = full_years_since(user.date_of_birth, start_date)
+    if age is None:
+        raise serializers.ValidationError(
+            {'date_of_birth': 'Укажите дату рождения в профиле'}
+        )
+    if age < car.min_age:
+        raise serializers.ValidationError(
+            {'date_of_birth': f'Минимальный возраст для этого автомобиля — {car.min_age} лет'}
+        )
+
+    experience = full_years_since(user.driving_license_date, start_date)
+    if experience is None:
+        raise serializers.ValidationError(
+            {'driving_license_date': 'Укажите дату получения прав в профиле'}
+        )
+    if experience < car.min_driving_experience:
+        raise serializers.ValidationError(
+            {'driving_license_date': f'Минимальный стаж вождения для этого автомобиля — {car.min_driving_experience} лет'}
+        )
+
+
+# Сериализатор платежа ЮKassa (только чтение — платежи создаёт сервер)
+class PaymentSerializer(serializers.ModelSerializer):
+    refund_status = serializers.CharField(read_only=True)
+    refund_amount = serializers.DecimalField(
+        max_digits=10, decimal_places=2, read_only=True, allow_null=True
+    )
+    refund_id = serializers.CharField(read_only=True)
+
+    class Meta:
+        model = Payment
+        fields = [
+            'id', 'status', 'amount', 'currency', 'confirmation_url',
+            'paid_at', 'error_message', 'created_date', 'updated_date',
+            'refund_status', 'refund_amount', 'refund_id',
+        ]
+        read_only_fields = fields
+
+
 # Сериализатор аренды (создание и список)
 class RentalListSerializer(serializers.ModelSerializer):
     car = CarListSerializer(read_only=True)                                      # Данные о машине
@@ -291,14 +419,26 @@ class RentalListSerializer(serializers.ModelSerializer):
         write_only=True,
         source='car',
     )
+    # Информация об оплате и возврате (вычисляется на сервере, только чтение)
+    payment_status = serializers.CharField(read_only=True)
+    is_paid = serializers.BooleanField(read_only=True)
+    refund_status = serializers.CharField(read_only=True)
+    is_refunded = serializers.BooleanField(read_only=True)
+    payments_enabled = serializers.SerializerMethodField()
 
     class Meta:
         model = Rental
         fields = [
             'id', 'car', 'car_id', 'renter',
             'start_date', 'end_date', 'total_price', 'status', 'created_date',
+            'payment_status', 'is_paid', 'refund_status', 'is_refunded',
+            'payments_enabled',
         ]
         read_only_fields = ['renter', 'total_price', 'status']  # Проставляются автоматически
+
+    def get_payments_enabled(self, obj):
+        # Показывает фронтенду, нужно ли требовать оплату (заданы ли ключи ЮKassa)
+        return payments_enabled()
 
     def get_fields(self):
         fields = super().get_fields()
@@ -317,7 +457,13 @@ class RentalListSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError({'car_id': 'Нельзя арендовать собственную машину'})
 
         # Проверка дат и доступности автомобиля (общая логика — в validate_rental_dates)
-        return validate_rental_dates(data, self.instance)
+        data = validate_rental_dates(data, self.instance)
+
+        # Требования к арендатору проверяем при создании брони
+        if not self.instance and car and request and request.user.is_authenticated:
+            validate_renter_eligibility(request.user, car, data.get('start_date'))
+
+        return data
 
     def create(self, validated_data):
         # Автоматический расчёт итоговой цены: цена_за_день * количество_дней
@@ -333,17 +479,27 @@ class RentalListSerializer(serializers.ModelSerializer):
 class RentalDetailSerializer(serializers.ModelSerializer):
     car = CarDetailSerializer(read_only=True)
     renter = UserSerializer(read_only=True)
+    payment_status = serializers.CharField(read_only=True)
+    is_paid = serializers.BooleanField(read_only=True)
+    refund_status = serializers.CharField(read_only=True)
+    is_refunded = serializers.BooleanField(read_only=True)
+    payments_enabled = serializers.SerializerMethodField()
 
     class Meta:
         model = Rental
         fields = [
             'id', 'car', 'renter',
             'start_date', 'end_date', 'total_price', 'status', 'created_date',
+            'payment_status', 'is_paid', 'refund_status', 'is_refunded',
+            'payments_enabled',
         ]
         # status/total_price/renter менять через PATCH нельзя:
         # статусы меняются только через /confirm/, /reject/, /start/, /complete/,
         # цена всегда пересчитывается автоматически из дат (см. update ниже)
         read_only_fields = ['renter', 'total_price', 'status']
+
+    def get_payments_enabled(self, obj):
+        return payments_enabled()
 
     def get_fields(self):
         fields = super().get_fields()
@@ -361,6 +517,14 @@ class RentalDetailSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError(
                 'Нельзя изменять даты завершённой или отменённой аренды'
             )
+
+        # Нельзя менять даты, если по аренде уже создан платёж:
+        # сумма платежа зафиксирована в ЮKassa и должна совпадать с арендой
+        if self.instance and ('start_date' in data or 'end_date' in data):
+            if self.instance.payments.filter(status__in=PAYMENT_ACTIVE_STATUSES).exists():
+                raise serializers.ValidationError(
+                    'Нельзя изменять даты аренды после создания платежа'
+                )
 
         # Проверка пересечений дат при продлении/изменении аренды
         return validate_rental_dates(data, self.instance)
@@ -501,6 +665,9 @@ class AdminUserSerializer(serializers.ModelSerializer):
         ]
         extra_kwargs = {'is_staff': {'read_only': True}}
 
+    def validate_email(self, value):
+        return normalize_unique_email(value, self.instance.pk if self.instance else None)
+
 
 # Сериализатор админа для жалоб.
 # У обычного пользователя status и admin_response — read_only,
@@ -539,27 +706,24 @@ class VerificationConfirmSerializer(serializers.Serializer):
     code = serializers.CharField(max_length=6)
 
 
-# Сериализатор запроса сброса пароля (принимает email)
+# Сериализатор запроса сброса пароля (принимает email).
+# Существование email НЕ проверяем в сериализаторе — иначе можно перебором
+# узнать, какие почты зарегистрированы (см. PasswordResetRequestAPIView).
 class PasswordResetRequestSerializer(serializers.Serializer):
     email = serializers.EmailField()
 
-    def validate_email(self, value):
-        # Проверка: пользователь с таким email должен существовать
-        if not User.objects.filter(email=value).exists():
-            raise serializers.ValidationError('Пользователь с таким email не найден')
-        return value
 
-
-# Сериализатор подтверждения сброса пароля (код + новый пароль)
+# Сериализатор подтверждения сброса пароля (код + новый пароль).
+# Существование пользователя проверяет view и отвечает одинаково в любом случае.
 class PasswordResetConfirmSerializer(serializers.Serializer):
     email = serializers.EmailField()
     code = serializers.CharField(max_length=6)
     new_password = serializers.CharField(write_only=True, min_length=8)
 
-    def validate_email(self, value):
-        if not User.objects.filter(email=value).exists():
-            raise serializers.ValidationError('Пользователь с таким email не найден')
-        return value
+    def validate(self, data):
+        user = User.objects.filter(email__iexact=data['email']).first()
+        check_password_strength(data['new_password'], user=user, field='new_password')
+        return data
 
 
 # Сериализатор смены пароля авторизованного пользователя (старый + новый пароль)
@@ -572,3 +736,8 @@ class PasswordChangeSerializer(serializers.Serializer):
         if not request.user.check_password(value):
             raise serializers.ValidationError('Старый пароль неверный')
         return value
+
+    def validate(self, data):
+        request = self.context.get('request')
+        check_password_strength(data['new_password'], user=request.user, field='new_password')
+        return data

@@ -1,5 +1,5 @@
-import { useState } from 'react'
-import { Link } from 'react-router-dom'
+import { useEffect, useRef, useState } from 'react'
+import { Link, useSearchParams } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useForm } from 'react-hook-form'
 import { zodResolver } from '@hookform/resolvers/zod'
@@ -120,17 +120,129 @@ function FeedbackModal({ rental }: { rental: Rental }) {
   )
 }
 
+function isAwaitingPayment(rental: Rental) {
+  // Платёж создан, но деньги ещё не подтверждены ЮKassa
+  return rental.payment_status === 'pending' || rental.payment_status === 'waiting_for_capture'
+}
+
+function PaymentBadge({ rental }: { rental: Rental }) {
+  // Возврат важнее статуса оплаты: показываем его даже после отмены аренды
+  if (rental.is_refunded) {
+    return <span className="badge st-active"><span className="b-dot" />Возвращено</span>
+  }
+  if (rental.refund_status === 'pending') {
+    return <span className="badge st-pending"><span className="b-dot" />Возврат в обработке</span>
+  }
+  if (rental.refund_status === 'failed') {
+    return <span className="badge st-canceled"><span className="b-dot" />Ошибка возврата</span>
+  }
+  if (rental.refund_status === 'canceled') {
+    return <span className="badge st-canceled"><span className="b-dot" />Возврат отменён</span>
+  }
+  // Показываем статус оплаты только когда онлайн-оплата включена
+  if (!rental.payments_enabled) return null
+  if (rental.is_paid) {
+    return <span className="badge st-active"><span className="b-dot" />Оплачено</span>
+  }
+  if (rental.status === 'confirmed' && rental.payment_status === 'canceled') {
+    return <span className="badge st-canceled"><span className="b-dot" />Оплата отменена</span>
+  }
+  if (rental.status === 'confirmed' && rental.payment_status === 'failed') {
+    return <span className="badge st-canceled"><span className="b-dot" />Ошибка оплаты</span>
+  }
+  if (rental.status === 'confirmed' && isAwaitingPayment(rental)) {
+    return <span className="badge st-pending"><span className="b-dot" />Ожидает оплаты</span>
+  }
+  return null
+}
+
 function RentalActions({ rental, chatId }: { rental: Rental; chatId?: number | null }) {
   const { user } = useAuth()
   const toast = useToast()
   const qc = useQueryClient()
   const isOwner = user?.id === rental.car.owner.id
   const isRenter = user?.id === rental.renter.id
+  const isParticipant = isOwner || isRenter
 
   const run = useMutation({
     mutationFn: (fn: (id: number) => Promise<unknown>) => fn(rental.id),
     onSuccess: () => {
       toast.success('Готово')
+      void qc.invalidateQueries({ queryKey: ['rentals'] })
+    },
+    onError: (err) => toast.error(apiErrorText(err)),
+  })
+
+  // Отмена аренды (для оплаченной — с автоматическим возвратом через ЮKassa)
+  const cancel = useMutation({
+    mutationFn: () => rentalApi.cancel(rental.id),
+    onSuccess: (res) => {
+      const r = res.data
+      if (r.is_refunded) {
+        toast.success('Деньги возвращены')
+      } else if (r.refund_status === 'pending') {
+        toast.toast('Возврат денег в обработке', 'info')
+      } else {
+        toast.success('Аренда отменена')
+      }
+      void qc.invalidateQueries({ queryKey: ['rentals'] })
+    },
+    onError: (err) => toast.error(apiErrorText(err)),
+  })
+
+  const cancelRental = () => {
+    const message = rental.is_paid && rental.payments_enabled
+      ? 'Отменить аренду? Деньги будут автоматически возвращены через ЮKassa.'
+      : 'Отменить аренду?'
+    if (confirm(message)) cancel.mutate()
+  }
+
+  const retryRefund = () => {
+    if (confirm('Повторить возврат денег через ЮKassa?')) cancel.mutate()
+  }
+
+  // Создание платежа и переход на страницу оплаты ЮKassa
+  const pay = useMutation({
+    mutationFn: () => rentalApi.pay(rental.id),
+    onSuccess: (res) => {
+      const payment = res.data
+      if (payment.status === 'succeeded') {
+        toast.success('Аренда уже оплачена')
+        void qc.invalidateQueries({ queryKey: ['rentals'] })
+        return
+      }
+      if (
+        payment.confirmation_url &&
+        (payment.status === 'pending' || payment.status === 'waiting_for_capture')
+      ) {
+        // Перенаправляем на защищённую страницу оплаты ЮKassa
+        window.location.assign(payment.confirmation_url)
+        return
+      }
+      toast.error('Не удалось получить ссылку на оплату')
+      void qc.invalidateQueries({ queryKey: ['rentals'] })
+    },
+    onError: (err) => toast.error(apiErrorText(err)),
+  })
+
+  // Ручная проверка оплаты/возврата (нужна локально, где webhook ЮKassa недоступен)
+  const sync = useMutation({
+    mutationFn: () => rentalApi.syncPayment(rental.id),
+    onSuccess: (res) => {
+      const p = res.data
+      if (p.refund_status === 'succeeded') {
+        toast.success('Деньги возвращены')
+      } else if (p.refund_status === 'canceled') {
+        toast.error('Возврат отменён')
+      } else if (p.refund_status === 'pending') {
+        toast.toast('Возврат ещё обрабатывается', 'info')
+      } else if (p.status === 'succeeded') {
+        toast.success('Оплата получена — можно начинать аренду')
+      } else if (p.status === 'canceled') {
+        toast.error('Платёж отменён')
+      } else {
+        toast.toast('Платёж ещё обрабатывается', 'info')
+      }
       void qc.invalidateQueries({ queryKey: ['rentals'] })
     },
     onError: (err) => toast.error(apiErrorText(err)),
@@ -148,9 +260,43 @@ function RentalActions({ rental, chatId }: { rental: Rental; chatId?: number | n
           </button>
         </>
       )}
+      {rental.status === 'pending' && isRenter && (
+        <button className="btn btn-sm btn-danger" disabled={cancel.isPending} onClick={cancelRental}>
+          {cancel.isPending ? 'Отменяем…' : 'Отменить'}
+        </button>
+      )}
       {rental.status === 'confirmed' && isRenter && (
-        <button className="btn btn-sm btn-primary" disabled={run.isPending} onClick={() => run.mutate(rentalApi.start)}>
-          Начать аренду
+        rental.payments_enabled && !rental.is_paid ? (
+          <>
+            <button className="btn btn-sm btn-primary" disabled={pay.isPending} onClick={() => pay.mutate()}>
+              {pay.isPending ? 'Создаём платёж…' : isAwaitingPayment(rental) ? 'Продолжить оплату' : 'Оплатить'}
+            </button>
+            {isAwaitingPayment(rental) && (
+              <button className="btn btn-sm btn-ghost" disabled={sync.isPending} onClick={() => sync.mutate()}>
+                {sync.isPending ? 'Проверяем…' : 'Проверить оплату'}
+              </button>
+            )}
+          </>
+        ) : (
+          <button className="btn btn-sm btn-primary" disabled={run.isPending} onClick={() => run.mutate(rentalApi.start)}>
+            Начать аренду
+          </button>
+        )
+      )}
+      {rental.status === 'confirmed' && isParticipant && (
+        <button className="btn btn-sm btn-danger" disabled={cancel.isPending} onClick={cancelRental}>
+          {cancel.isPending ? 'Отменяем…' : 'Отменить'}
+        </button>
+      )}
+      {rental.refund_status === 'pending' && isParticipant && rental.payments_enabled && (
+        <button className="btn btn-sm btn-ghost" disabled={sync.isPending} onClick={() => sync.mutate()}>
+          {sync.isPending ? 'Проверяем…' : 'Проверить возврат'}
+        </button>
+      )}
+      {rental.status === 'canceled' && isParticipant && rental.is_paid && rental.payments_enabled
+        && (rental.refund_status === 'failed' || rental.refund_status === 'canceled') && (
+        <button className="btn btn-sm btn-danger" disabled={cancel.isPending} onClick={retryRefund}>
+          {cancel.isPending ? 'Оформляем возврат…' : 'Повторить возврат'}
         </button>
       )}
       {rental.status === 'active' && isRenter && (
@@ -175,13 +321,55 @@ function RentalActions({ rental, chatId }: { rental: Rental; chatId?: number | n
 
 export function RentalsPage() {
   const { user } = useAuth()
+  const toast = useToast()
+  const qc = useQueryClient()
+  const [searchParams, setSearchParams] = useSearchParams()
+  const autoSyncStarted = useRef(false)
   const [status, setStatus] = useState<'' | RentalStatus>('')
   const [page, setPage] = useState(1)
+
+  // ЮKassa возвращает пользователя на /rentals?payment=return&rental_id=...
+  // Сразу проверяем статус платежа через API, не дожидаясь webhook
+  // (локально webhook недоступен, в production он тоже обновит статус).
+  useEffect(() => {
+    if (searchParams.get('payment') !== 'return') return
+    if (autoSyncStarted.current) return
+    autoSyncStarted.current = true
+    const rentalId = Number(searchParams.get('rental_id'))
+    setSearchParams({}, { replace: true })
+    if (!Number.isInteger(rentalId) || rentalId <= 0) return
+
+    rentalApi
+      .syncPayment(rentalId)
+      .then((res) => {
+        if (res.data.status === 'succeeded') {
+          toast.success('Оплата прошла успешно')
+        } else if (res.data.status === 'canceled') {
+          toast.error('Платёж отменён')
+        } else {
+          toast.toast('Платёж ещё обрабатывается', 'info')
+        }
+      })
+      .catch((err) => toast.error(apiErrorText(err)))
+      .finally(() => {
+        void qc.invalidateQueries({ queryKey: ['rentals'] })
+      })
+  }, [searchParams, setSearchParams, toast, qc])
 
   const { data, isPending, isError, error } = useQuery({
     queryKey: ['rentals', { status, page }],
     queryFn: () =>
       rentalApi.list({ status, page, page_size: PAGE_SIZE }).then((r) => r.data),
+    // Если среди аренд есть ожидающий платёж — обновляем список раз в 5 секунд,
+    // чтобы после webhook ЮKassa статус «Оплачено» появился без перезагрузки.
+    refetchInterval: (query) => {
+      const results = query.state.data?.results ?? []
+      const waitingPayment = results.some(
+        (r) => r.status === 'confirmed' && r.payments_enabled && !r.is_paid && isAwaitingPayment(r),
+      )
+      const waitingRefund = results.some((r) => r.refund_status === 'pending')
+      return waitingPayment || waitingRefund ? 5000 : false
+    },
   })
 
   const { data: chats } = useQuery({
@@ -241,6 +429,7 @@ export function RentalsPage() {
                   </div>
                 </div>
                 <div className="row" style={{ gap: 12, alignItems: 'center' }}>
+                  <PaymentBadge rental={rental} />
                   <RentStatusBadge status={rental.status} />
                 </div>
               </div>

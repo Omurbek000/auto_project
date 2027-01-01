@@ -9,6 +9,7 @@ media/
 
 # Secrets
 .env
+.env.production
 
 # Logs
 logs

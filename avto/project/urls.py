@@ -10,12 +10,13 @@ from .views import (
     UserProfileListAPIView, UserProfileDetailAPIView,
     SendVerificationCodeAPIView, ConfirmVerificationCodeAPIView,
     CarListAPIView, CarOwnerListAPIView, CarAvailableAPIView,
-    CarDetailAPIView, CarUnavailableDateAPIView,
+    CarDetailAPIView, CarUnavailableDateAPIView, CarUnavailableDateDeleteAPIView,
     CarImageUploadAPIView, CarImageBulkUploadAPIView, CarImageDeleteAPIView, CarImageSetMainAPIView,
     CarCalendarAPIView,
     FavoriteListAPIView, FavoriteDeleteAPIView,
     RentalListAPIView, RentalDetailAPIView,
     RentalConfirmAPIView, RentalRejectAPIView, RentalStartAPIView, RentalCompleteAPIView,
+    RentalCancelAPIView, RentalPayAPIView, RentalPaymentSyncAPIView, YooKassaWebhookAPIView,
     FeedbackViewSet,
     ChatListAPIView, ChatDetailAPIView, ChatMessageCreateAPIView, ChatMarkReadAPIView,
     ComplaintListAPIView, ComplaintDetailAPIView,
@@ -53,6 +54,7 @@ urlpatterns = [
     path('car/available/', CarAvailableAPIView.as_view(), name='car_available'),
     path('car/<int:pk>/', CarDetailAPIView.as_view(), name='car_detail'),
     path('car/<int:car_id>/unavailable/', CarUnavailableDateAPIView.as_view(), name='car_unavailable_dates'),
+    path('car/unavailable/<int:pk>/', CarUnavailableDateDeleteAPIView.as_view(), name='car_unavailable_date_detail'),
     path('car/image/upload/', CarImageUploadAPIView.as_view(), name='car_image_upload'),
     path('car/image/bulk-upload/', CarImageBulkUploadAPIView.as_view(), name='car_image_bulk_upload'),
     path('car/image/<int:pk>/set-main/', CarImageSetMainAPIView.as_view(), name='car_image_set_main'),
@@ -72,6 +74,14 @@ urlpatterns = [
     path('rental/<int:pk>/reject/', RentalRejectAPIView.as_view(), name='rental_reject'),
     path('rental/<int:pk>/start/', RentalStartAPIView.as_view(), name='rental_start'),
     path('rental/<int:pk>/complete/', RentalCompleteAPIView.as_view(), name='rental_complete'),
+    # Отмена аренды с автоматическим возвратом платежа ЮKassa
+    path('rental/<int:pk>/cancel/', RentalCancelAPIView.as_view(), name='rental_cancel'),
+    # Оплата ЮKassa: создать платёж / вручную обновить статус
+    path('rental/<int:pk>/pay/', RentalPayAPIView.as_view(), name='rental_pay'),
+    path('rental/<int:pk>/payment/sync/', RentalPaymentSyncAPIView.as_view(), name='rental_payment_sync'),
+
+    # Webhook ЮKassa (без авторизации, проверка через API ЮKassa)
+    path('payments/yookassa/webhook/', YooKassaWebhookAPIView.as_view(), name='yookassa_webhook'),
 
     # Чат
     path('chat/', ChatListAPIView.as_view(), name='chat_list'),

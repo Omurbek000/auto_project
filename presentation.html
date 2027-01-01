@@ -212,7 +212,7 @@
         <span class="chip"><span class="dot"></span><b>Swagger /docs/</b></span>
       </div>
       <div class="rv d5" style="display:flex;gap:24px;flex-wrap:wrap;justify-content:center">
-        <div class="stat"><div class="num" data-count="128">0</div><div class="cap">автотестов</div></div>
+        <div class="stat"><div class="num" data-count="268">0</div><div class="cap">автотестов</div></div>
         <div class="stat"><div class="num" data-count="60">0</div><div class="cap">эндпоинтов</div></div>
         <div class="stat"><div class="num" data-count="12">0</div><div class="cap">моделей данных</div></div>
       </div>
@@ -251,7 +251,7 @@
         <div class="glass rv d5"><div class="ic">DB</div><div class="card-title">SQLite</div><div class="card-desc">По умолчанию; PostgreSQL/MySQL — на проде.</div></div>
         <div class="glass rv d6"><div class="ic">Sw</div><div class="card-title">drf-yasg</div><div class="card-desc">Интерактивный Swagger на /docs/ для тестирования.</div></div>
         <div class="glass rv d7"><div class="ic">EM</div><div class="card-title">SMTP + Twilio</div><div class="card-desc">Email/SMS; в dev — вывод в консоль.</div></div>
-        <div class="glass rv d8"><div class="ic">T8</div><div class="card-title">128 автотестов</div><div class="card-desc">Модели, API, права, бизнес-логика, пагинация, аудит.</div></div>
+        <div class="glass rv d8"><div class="ic">T8</div><div class="card-title">268 автотеста</div><div class="card-desc">Модели, API, права, бизнес-логика, пагинация, аудит.</div></div>
       </div>
     </div>
   </section>
@@ -276,7 +276,7 @@
 │   ├── services.py        <span class="s"># email/SMS, журнал аудита</span>
 │   ├── filters.py · pagination.py
 │   ├── admin.py           <span class="s"># админка + read-only аудит</span>
-│   └── tests.py           <span class="s"># 128 тестов</span>
+│   └── tests.py           <span class="s"># 268 теста</span>
 ├── <span class="p">manage.py</span> · db.sqlite3</div>
       </div>
       <div class="rv d5" style="display:flex;gap:10px;flex-wrap:wrap;margin-top:18px">
@@ -731,7 +731,7 @@
       <h2 class="rv d2">Тестирование</h2>
       <div class="grid g2" style="margin-top:22px;align-items:center">
         <div class="glass rv d4" style="text-align:center;padding:34px">
-          <div class="num" data-count="128" style="font-size:92px;font-weight:800;background:linear-gradient(90deg,var(--a1),var(--a2));-webkit-background-clip:text;background-clip:text;color:transparent">0</div>
+          <div class="num" data-count="268" style="font-size:92px;font-weight:800;background:linear-gradient(90deg,var(--a1),var(--a2));-webkit-background-clip:text;background-clip:text;color:transparent">0</div>
           <div class="card-title" style="margin-top:6px">автотестов — все проходят</div>
           <div class="card-desc" style="margin-top:8px"><span class="mono" style="color:#34d399">python manage.py test</span> → OK</div>
         </div>
@@ -792,7 +792,7 @@
     <div class="wrap" style="text-align:center;align-items:center;display:flex;flex-direction:column;gap:18px">
       <div class="rv d1"><div class="logo" style="font-size:56px">AVTO<span style="color:var(--a2)">.</span></div></div>
       <h2 class="rv d2" style="font-size:clamp(28px,4vw,46px)"><span class="grad">Бэкенд готов к фронту</span></h2>
-      <div class="sub rv d3" style="text-align:center;max-width:56ch">Полный цикл аренды · защита от двойного бронирования · админ-дашборд · аудит · 128 тестов</div>
+      <div class="sub rv d3" style="text-align:center;max-width:56ch">Полный цикл аренды · защита от двойного бронирования · оплата и возвраты ЮKassa · админ-дашборд · аудит · 268 тестов</div>
       <div class="rv d4" style="display:flex;gap:10px;flex-wrap:wrap;justify-content:center;margin-top:8px">
         <span class="chip">оплата (ЮKassa / Stripe)</span>
         <span class="chip">верификация документов</span>

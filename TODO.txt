@@ -1,8 +1,9 @@
 === ПЛАН РАЗВИТИЯ ПРОЕКТА (AVTO — Car Rental Platform) ===
 
-Текущий статус: бекенд и фронтенд функционально готовы.
-131 автотест проходит, фронт собирается (npm run build).
-См. README.md, STYLES_GUIDE.txt и презентации в корне.
+Текущий статус: бекенд и фронтенд функционально готовы, production-стек подготовлен,
+интегрированы онлайн-оплата и автоматический возврат ЮKassa (включаются ключами в .env).
+268 автотестов бэкенда и 15 фронтенд-тестов проходят, фронт собирается (npm run build).
+См. README.md, DEPLOY.md, STYLES_GUIDE.txt и презентации в корне.
 
 =============================================
   1. ЧТО УЖЕ СДЕЛАНО (выполнено)
@@ -43,6 +44,15 @@
 [x] Продление аренды через PATCH с автопересчётом цены
 [x] Автосмена доступности машины (сигналы)
 [x] Автосоздание чата при аренде
+[x] Онлайн-оплата ЮKassa (API v3): модель Payment, /rental/<id>/pay/,
+    /rental/<id>/payment/sync/, webhook /payments/yookassa/webhook/ с перепроверкой
+    через API, проверка суммы/валюты, запрет старта без оплаты при заданных ключах,
+    блокировка смены дат после создания платежа, кнопки оплаты на фронтенде
+    (инструкция — в settings.py, project/payments.py, DEPLOY.md, .env.example)
+[x] Автоматический возврат платежа при отмене оплаченной аренды (миграция 0009):
+    модель Refund, /rental/<id>/cancel/, POST /refunds и GET /refunds/{id},
+    отмена pending-платежа без возврата, идемпотентные повторы, webhook refund.*,
+    синхронизация возврата, кнопки «Отменить»/«Проверить возврат»/«Повторить возврат»
 
 === ОТЗЫВЫ ===
 [x] Отзыв на машину (арендатор) и на арендатора (владелец)
@@ -72,7 +82,7 @@
 [x] Управление пользователем: блокировка, верификация, роли
 [x] Аналитика платформы /admin/analytics/ (KPI БЕЗ денег)
 [x] Журнал всех операций /admin/operations/ (без сумм)
-[x] Финансы анонимны для админа
+[x] Финансы анонимны для админа в API (без сумм; полная анонимность невозможна из-за публичных цен и календаря — by design)
 [x] Управление жалобами: статус + ответ админа
 [x] Журнал аудита /admin/audit/ + read-only в админке Django
 [x] Защита: is_staff через API не выдаётся; суперпользователя меняет только суперпользователь
@@ -81,12 +91,13 @@
 [x] Пагинация на всех списках
 [x] Логгирование вместо bare except
 [x] TIME_ZONE: timezone.now() везде
-[x] Swagger /docs/
+[x] Swagger /docs/ (в проде закрывается через ENABLE_API_DOCS=False)
+[x] Health-check /health/ (приложение + БД, 200/503)
 
 === ТЕСТЫ ===
-[x] 131 тест — все проходят (python manage.py test)
+[x] 268 тестов бэкенда — все проходят (python manage.py test)
 
-=== ФРОНТЕНД (React 18 + TS + Vite) ===
+=== ФРОНТЕНД (React 19 + TS + Vite) ===
 [x] Логин/регистрация с редиректом по ролям
 [x] Главная: поиск, фильтры, карточки, пагинация
 [x] Детальная страница машины + календарь брони + лайтбокс фото
@@ -113,21 +124,29 @@
 =============================================
 
 === КРИТИЧЕСКОЕ (до запуска в прод) ===
-[ ] Интеграция оплаты (ЮKassa / Stripe)
-    - Модель Payment / транзакции
-    - Webhook для подтверждения оплаты
-    - Блокировка аренды до оплаты (или депозит)
+[x] Интеграция оплаты ЮKassa
+    - Модель Payment (миграция 0008) и история попыток оплаты
+    - Webhook для подтверждения оплаты (с перепроверкой через API ЮKassa)
+    - Блокировка старта аренды до оплаты (когда заданы ключи ЮKassa)
+    - Ручная синхронизация статуса для локальной разработки
+[x] Автоматический возврат платежа при отмене оплаченной аренды
+    - Модель Refund (миграция 0009), POST /rental/<id>/cancel/ и webhook refund.*
+    - Полный возврат через API ЮKassa, повтор при failed/canceled, отмена
+      незавершённого pending-платежа без возврата
+    - Кнопки «Отменить», «Проверить возврат», «Повторить возврат» на фронтенде
 [ ] Реальный SMS-шлюз (Twilio подключён, проверить на проде)
 [ ] SMTP-письма (настройки в .env есть, проверить на проде)
-[ ] DEBUG=False и корректный SECRET_KEY для продакшна
-[ ] ALLOWED_HOSTS — реальные домены вместо localhost
-[ ] HTTPS + безопасные cookie/headers
+[x] DEBUG=False и корректный SECRET_KEY для продакшна (docker-compose.prod.yml + .env.production.example)
+[x] ALLOWED_HOSTS — реальные домены вместо localhost (.env.production.example)
+[x] HTTPS + безопасные cookie/headers (Caddy + SECURE_* в settings.py)
 
 === ИНФРАСТРУКТУРА ===
-[ ] Docker + docker-compose
-[ ] CI/CD (GitHub Actions)
+[x] Docker + docker-compose (dev и production: Caddy + HTTPS, DEPLOY.md)
+[x] CI/CD (GitHub Actions)
 [ ] requirements.lock
-[ ] Деплой фронтенда (dist/ → nginx/CDN) и включение GitHub Pages для презентаций
+[x] Деплой фронтенда в production (dist/ → nginx в docker-compose.prod.yml)
+[ ] Включение GitHub Pages для презентаций
+[ ] Фактический деплой на сервер по DEPLOY.md (нужны домен и сервер)
 
 === ФУНКЦИОНАЛ (для полноты продукта) ===
 [ ] Верификация документов владельца (паспорт/права) — модель Document
@@ -143,10 +162,10 @@
 === УЛУЧШЕНИЯ КОДА (по мере роста) ===
 [ ] Дробление views.py на модули (car/, rental/, auth/, chat/, admin/...)
 [ ] Сервисный слой для бизнес-логики аренды
-[ ] Celery для отправки email/SMS (сейчас синхронно в запросе)
-[ ] Вынести секреты прод-окружения из settings.py
-[ ] Индексы на часто фильтруемые поля (car.location, rental.status)
-[ ] Тесты фронтенда (Vitest + Testing Library)
+[x] Celery для отправки email/SMS (очередь Celery/Redis + worker в docker-compose, fallback на фоновый поток)
+[x] Секреты прод-окружения — в .env.production (шаблон .env.production.example), не в settings.py
+[x] Индексы на часто фильтруемые поля (car.location, rental.status — миграция 0007)
+[x] Базовые тесты фронтенда (Vitest: client.ts, 15 тестов)
 
 =============================================
   3. ЗАМЕТКИ
@@ -155,5 +174,12 @@
 - Чтобы сдавать машины, нужно включить is_owner=True в профиле
 - Админ создаётся через createsuperuser (is_staff=True, is_superuser=True)
 - SMS/Email-заглушки (консоль) — пока не настроены в .env
-- Swagger API доступен на /docs/
+- Swagger API доступен на /docs/ в dev; в проде выключен через ENABLE_API_DOCS=False
+- Health-check: /health/ (используется Docker healthcheck в production)
+- Production-деплой: см. DEPLOY.md (Caddy + HTTPS, docker-compose.prod.yml, бэкапы)
 - Настройка email/SMS подробно описана в SETUP_GUIDE.txt
+- ЮKassa: ключи YOOKASSA_SHOP_ID/YOOKASSA_SECRET_KEY в .env; пока они пустые,
+  оплата и возвраты выключены и старт аренды работает как раньше. Webhook в кабинете:
+  https://<DOMAIN>/payments/yookassa/webhook/ (события payment.succeeded,
+  payment.canceled, refund.succeeded, refund.canceled). Инструкция — в комментариях
+  settings.py, payments.py и DEPLOY.md
